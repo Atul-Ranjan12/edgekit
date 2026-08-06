@@ -199,3 +199,121 @@ def tail_ratio(returns, q: float = 0.05) -> float:
     hi = abs(np.quantile(r, 1.0 - q))
     lo = abs(np.quantile(r, q))
     return float(hi / lo) if lo > 0 else float("inf")
+
+
+# --- Extreme value theory: peaks-over-threshold --------------------------------
+
+
+def gpd_fit(losses, q: float = 0.95) -> dict:
+    """Fit a Generalized Pareto Distribution to threshold exceedances (POT).
+
+    The Pickands-Balkema-de Haan theorem says excesses over a high threshold ``u``
+    converge to a GPD ``G(y) = 1 - (1 + xi*y/beta)^(-1/xi)`` regardless of the parent
+    distribution — the tail has a universal shape, and ``xi`` is its fatness: ``xi>0``
+    is a power-law (Pareto) tail with tail index ``1/xi``, ``xi=0`` exponential,
+    ``xi<0`` a finite endpoint. A Pareto(alpha) parent therefore yields ``xi = 1/alpha``.
+
+    Estimation is by probability-weighted moments (Hosking-Wallis 1987), closed form —
+    no likelihood iteration, no scipy. With exceedances ``y`` and the PWMs
+    ``a0 = E[Y]``, ``a1 = E[Y*(1-F(Y))]`` (estimated from the order statistics with
+    unbiased plotting positions)::
+
+        xi   = 2 - a0 / (a0 - 2*a1)
+        beta = 2 * a0 * a1 / (a0 - 2*a1)
+
+    PWM is well-behaved for ``xi < 1/2`` — i.e. any tail with finite variance, which
+    covers every market you can hold without a death wish.
+
+    ``losses`` : POSITIVE loss numbers (use ``-returns`` for a return series).
+    ``q``      : threshold quantile of the losses; exceedances are ``losses > quantile(q)``.
+
+    Returns ``{"xi", "beta", "threshold", "n_exceed"}``. Raises ``ValueError`` when
+    fewer than 5 exceedances survive (the tail cannot be fit on a handful of points).
+    """
+    x = _clean(losses)
+    u = float(np.quantile(x, q)) if x.size else 0.0
+    y = np.sort(x[x > u] - u)                           # excesses, ascending
+    n = y.size
+    if n < 5:
+        raise ValueError(f"only {n} exceedances above the {q:.0%} threshold; need >= 5")
+    a0 = float(y.mean())
+    w = (n - 1.0 - np.arange(n)) / (n - 1.0)            # unbiased weights for E[Y*(1-F)]
+    a1 = float((y * w).mean())
+    denom = a0 - 2.0 * a1
+    if abs(denom) < 1e-300:
+        raise ValueError("degenerate exceedances: PWM denominator is zero")
+    xi = 2.0 - a0 / denom
+    beta = 2.0 * a0 * a1 / denom
+    if beta <= 0:
+        raise ValueError(f"PWM produced non-positive scale beta={beta:.3g}; raise q or check data")
+    return {"xi": float(xi), "beta": float(beta), "threshold": u, "n_exceed": int(n)}
+
+
+def evt_var_es(returns, alpha: float = 0.01, q: float = 0.95) -> tuple[float, float]:
+    """EVT (POT) Value-at-Risk and Expected Shortfall at confidence ``1-alpha``.
+
+    Where :func:`value_at_risk` interpolates *inside* the sample, EVT extrapolates
+    *beyond* it: fit a GPD to the losses above the ``q``-quantile threshold
+    (:func:`gpd_fit`), then read the far quantile off the fitted tail. With ``n``
+    observations, ``n_u`` exceedances over threshold ``u``, and tail fraction
+    ``p_u = n_u/n``::
+
+        VaR = u + (beta/xi) * ((p_u/alpha)^xi - 1)          (xi -> 0: u + beta*ln(p_u/alpha))
+        ES  = (VaR + beta - xi*u) / (1 - xi)                (infinite when xi >= 1)
+
+    On fat-tailed data the EVT VaR sits *above* the Gaussian VaR at deep alphas —
+    the Gaussian tail decays too fast and understates rare losses; the GPD tail
+    keeps the power law. Both numbers are POSITIVE loss fractions and ``es > var``
+    always (for ``xi < 1``).
+
+    ``returns`` : plain returns (losses are ``-returns`` internally).
+    ``alpha``   : tail probability of the reported quantile; must be smaller than the
+                  tail fraction ``1-q`` or you are interpolating, not extrapolating.
+    ``q``       : GPD threshold quantile passed through to :func:`gpd_fit`.
+    """
+    losses = -_clean(returns)
+    n = losses.size
+    if n == 0:
+        return 0.0, 0.0
+    fit = gpd_fit(losses, q)
+    xi, beta, u = fit["xi"], fit["beta"], fit["threshold"]
+    p_u = fit["n_exceed"] / n
+    if alpha >= p_u:
+        raise ValueError(f"alpha={alpha} is not beyond the threshold tail (p_u={p_u:.3f}); lower alpha or q")
+    ratio = p_u / alpha
+    if abs(xi) < 1e-6:                                  # exponential-tail limit
+        var = u + beta * np.log(ratio)
+        es = var + beta
+    else:
+        var = u + beta / xi * (ratio ** xi - 1.0)
+        es = (var + beta - xi * u) / (1.0 - xi) if xi < 1.0 else float("inf")
+    return float(var), float(es)
+
+
+def hill(losses, k: int | None = None) -> float:
+    """Hill estimator of the tail index ``alpha`` (a Pareto tail decays as ``x^-alpha``).
+
+    Uses the top ``k`` order statistics of the POSITIVE losses: with descending order
+    stats ``x_(1) >= ... >= x_(k+1)``::
+
+        1/alpha_hat = mean_{i<=k} ln(x_(i) / x_(k+1))
+
+    — the MLE of the Pareto exponent above the random threshold ``x_(k+1)``. Small
+    ``alpha`` means a fat tail (moments of order ``>= alpha`` are infinite; alpha=3
+    already kills the kurtosis). The classic bias/variance dial is ``k``: too small is
+    noisy, too large drags in the non-tail body. Default ``k = floor(sqrt(n))`` — the
+    standard pragmatic middle; for serious work sweep ``k`` and look for the Hill-plot
+    plateau. Reciprocal of the GPD shape: for a true Pareto, ``alpha = 1/xi``.
+    """
+    x = _clean(losses)
+    x = np.sort(x[x > 0])[::-1]                         # descending, positive only
+    n = x.size
+    if n < 3:
+        raise ValueError(f"need at least 3 positive losses, got {n}")
+    if k is None:
+        k = int(np.sqrt(n))
+    k = int(min(max(k, 2), n - 1))
+    inv_alpha = float(np.mean(np.log(x[:k] / x[k])))
+    if inv_alpha <= 0:
+        return float("inf")                             # ties at the top: no measurable tail
+    return float(1.0 / inv_alpha)

@@ -3,7 +3,7 @@
 > A systematic-trading research toolkit: **load → backtest → prove-or-kill → size → ship.**
 > Prime directive: *assume every edge is fake until proven otherwise.*
 
-This is the complete, source-derived API reference for `edgekit` v0.1.0. Every public
+This is the complete, source-derived API reference for `edgekit` v0.2.0. Every public
 symbol below is copied faithfully from the code — signatures, defaults, and return
 shapes are exact.
 
@@ -21,11 +21,19 @@ shapes are exact.
   extras loaded lazily: `[viz]` (matplotlib), `[ml]` (scikit-learn / xgboost / lightgbm),
   `[io]` (pyarrow).
 
-Top-level convenience re-exports (available as `edgekit.<name>`): submodules `challenge,
-core, costs, data, engine, indicators, metrics, ml, portfolio, report, sizing, strategy,
-validation, viz`; and symbols `OHLC, Signal, Trade, as_ohlc, lag, trades_to_frame,
-EntryIntent, run_bar_loop, run_backtest, CostModel, cost_stress, trade_stats,
-equity_stats, max_drawdown, profit_factor, sharpe, sortino, dd_matched_size`.
+Top-level convenience re-exports (available as `edgekit.<name>`): **all 25 submodules**
+(`allocate, challenge, core, costs, data, dependence, engine, execution, factors,
+indicators, metrics, microstructure, ml, monitor, optimize, options, portfolio, report,
+risk, sim, sizing, strategy, timeseries, validation, viz`), plus well over a hundred
+flat symbol re-exports: the core types (`OHLC, Signal, Trade, as_ohlc, lag,
+trades_to_frame`), the engines (`EntryIntent, run_bar_loop, run_backtest`), costs
+(`CostModel, cost_stress`), the keyless data fetchers and information-driven bars
+(`fetch, fetch_binance_klines, fetch_stooq, fetch_coinbase, fetch_yahoo,
+fetch_funding_rates, volume_bars, dollar_bars, imbalance_bars`), the report builders
+(`Report, tear_sheet, three_report_suite`), and the public surfaces of `metrics, risk,
+dependence, sim, timeseries, optimize, factors, options, microstructure, execution,
+allocate, monitor` plus the `viz` chart vocabulary. The exact list is `__all__` in
+`src/edgekit/__init__.py`.
 
 ---
 
@@ -34,17 +42,28 @@ equity_stats, max_drawdown, profit_factor, sharpe, sortino, dd_matched_size`.
 - [`core`](#core)
 - [`data`](#data)
 - [`indicators`](#indicators)
+- [`timeseries`](#timeseries)
+- [`sim`](#sim)
 - [`engine`](#engine)
 - [`costs`](#costs)
+- [`microstructure`](#microstructure)
+- [`execution`](#execution)
 - [`metrics`](#metrics)
+- [`risk`](#risk)
+- [`dependence`](#dependence)
+- [`optimize`](#optimize)
+- [`factors`](#factors)
+- [`options`](#options)
 - [`sizing`](#sizing)
+- [`allocate`](#allocate)
 - [`validation`](#validation)
 - [`portfolio`](#portfolio)
 - [`challenge`](#challenge)
+- [`monitor`](#monitor)
 - [`viz`](#viz)
 - [`report`](#report)
-- [`strategy`](#strategy) — `BaseStrategy`, `ORB`, `SmaCross`
-- [`ml`](#ml) — `config`, `labeling`, `splits`, `features`, `models`, `metrics`, `export`
+- [`strategy`](#strategy) — `BaseStrategy`, `ORB`, `SmaCross`, `BollingerRevert`, `HawkesBreakout`, `PairsCoint`, `CsMomentum`, `Carry`
+- [`ml`](#ml) — `config`, `labeling`, `splits`, `features`, `models`, `metrics`, `importance`, `export`
 
 ---
 
@@ -315,6 +334,73 @@ Needs `pyarrow`.
 df = data.hashed_parquet_cache(["SOLUSDT", 5, {"tf": "H4"}], build_fn, "cache/")
 ```
 
+### Other keyless fetchers (signatures only)
+
+```python
+fetch(source: str, symbol: str, interval: str = "1d", start=None, end=None,
+      out: str | Path | None = None) -> pd.DataFrame      # one common entry point over the sources below
+fetch_stooq(symbol: str, interval: str = "d", start=None, end=None) -> pd.DataFrame
+fetch_coinbase(product: str = "BTC-USD", granularity: int = 86400, start=None, end=None) -> pd.DataFrame
+fetch_yahoo(symbol: str, interval: str = "1d", start=None, end=None) -> pd.DataFrame
+```
+
+### `fetch_funding_rates`
+
+```python
+fetch_funding_rates(symbol: str = "BTCUSDT", limit: int = 1000) -> pd.DataFrame
+```
+
+Fetch perpetual funding-rate history from Binance futures
+(`fapi/v1/fundingRate`, keyless, stdlib transport): at most `limit` <= 1000
+most-recent settlements (~8h apart, so ~333 days per call). Funding is the carry of a
+perpetual — the natural input to `edgekit.strategy.Carry` on a crypto universe.
+Offline or blocked, raises a clear `ConnectionError` instead of an opaque urllib
+traceback.
+
+- Returns: frame indexed by `time_utc` (tz-naive UTC, sorted, de-duplicated) with one
+  float `rate` column (per-interval funding fraction; longs pay shorts when positive).
+
+### `volume_bars`
+
+```python
+volume_bars(df: pd.DataFrame, threshold: float) -> pd.DataFrame
+```
+
+Resample time bars into **volume bars**: one bar per `threshold` units traded, so
+busy periods produce many bars and dead ones few — per-bar returns are closer to
+i.i.d. (the Lopez de Prado argument for information-driven bars). `df` is an
+OHLC-contract frame with a `volume`/`tick_volume` column. Each output bar is stamped
+with the timestamp of the LAST source bar in its bucket (the completion time), so
+acting on a bar at its own timestamp never reads the future. The final partial bucket
+is kept. Raises `ValueError` for a non-positive threshold.
+
+- Returns: OHLCV bars (`open/high/low/close/volume`) indexed by `time_utc`.
+
+### `dollar_bars`
+
+```python
+dollar_bars(df: pd.DataFrame, threshold: float) -> pd.DataFrame
+```
+
+Like `volume_bars` but the running total is `close * volume` — traded value, not unit
+count. More stable across long histories: when the price 10x-es, a fixed unit-volume
+threshold silently 10x-es the value per bar, while a dollar threshold keeps bars
+economically comparable. Same bucketing, completion-time stamping, and partial-bucket
+handling as `volume_bars`.
+
+### `imbalance_bars`
+
+```python
+imbalance_bars(df: pd.DataFrame, threshold: float) -> pd.DataFrame
+```
+
+Resample time bars into **imbalance bars**: each source bar's volume is signed by the
+tick rule (`edgekit.microstructure.tick_rule`, lazily imported) and accumulated; when
+`|Σ sign·volume|` crosses `threshold` the bar closes and the accumulator resets.
+One-sided flow — the footprint of informed trading — mints bars quickly, so these
+bars oversample exactly the periods where prices are being pushed. The final partial
+bucket is kept. Raises `ValueError` for a non-positive threshold.
+
 ---
 
 ## indicators
@@ -470,6 +556,277 @@ cross_sectional_rank(matrix: pd.DataFrame) -> pd.DataFrame
 
 Row-wise rank in [0,1] across assets (columns) — the cross-sectional momentum/reversal
 signal (row = one date, column = one instrument).
+
+---
+
+## timeseries
+
+`edgekit.timeseries` — time-series statistics and state-space tools: return/volatility
+transforms, autocorrelation and stationarity diagnostics, Kalman filters, GARCH, HMM
+regimes, fractional differencing, structural-break events, and spectral analysis.
+numpy + pandas only.
+
+Core toolkit (signatures only; full docstrings in the source):
+
+```python
+returns(prices, log: bool = False) -> np.ndarray
+log_returns(prices) -> np.ndarray
+rolling_volatility(rets, window: int = 20, periods_per_year: float | None = None) -> np.ndarray
+ewma_volatility(rets, lam: float = 0.94) -> np.ndarray
+realized_vol(rets, window: int = 20) -> np.ndarray
+acf(x, nlags: int = 40) -> np.ndarray
+pacf(x, nlags: int = 40) -> np.ndarray
+autocorr(x, lag: int = 1) -> float
+ljung_box(x, lags: int = 10) -> dict
+variance_ratio(prices, k: int = 2) -> float
+hurst_exponent(x, max_lag: int = 50) -> float
+adf_stat(x, lags: int = 1) -> float
+stationarity_report(x) -> dict
+difference(x, d: int = 1) -> np.ndarray
+seasonal_decompose(series, period: int) -> dict
+make_features(df: pd.DataFrame, windows=(5, 20, 60), lags=(1, 2, 3, 5), calendar: bool = True) -> pd.DataFrame
+add_lags(df: pd.DataFrame, cols, lags=(1, 2, 3)) -> pd.DataFrame
+kalman_hedge(y, x, delta: float = 1e-4, r: float = 1.0) -> dict
+ou_params(spread) -> dict
+garch11(rets, max_iter: int = 200) -> dict
+hmm_two_state(x, iters: int = 100, seed: int = 0) -> dict
+```
+
+### `fracdiff`
+
+```python
+fracdiff(series: pd.Series, d: float, threshold: float = 1e-4) -> pd.Series
+```
+
+Fixed-width fractional differencing — FFD (Lopez de Prado, AFML ch. 5). Applies the
+binomial expansion of `(1-B)^d` with a fixed-width weight window, truncating once
+`|w_k| < threshold` (recursion `w_0 = 1`, `w_k = -w_{k-1}*(d-k+1)/k`). `d=0` is the
+identity, `d=1` the first difference; `0 < d < 1` sheds the unit root while keeping
+memory of the level. In practice, sweep `d` upward and stop at the smallest value
+whose output passes an ADF test.
+
+- Returns: Series aligned to the input with `width-1` leading NaNs (the fixed-window
+  warmup).
+
+### `cusum_breaks`
+
+```python
+cusum_breaks(series, threshold: float = 5.0) -> list
+```
+
+Symmetric CUSUM filter on standardized first differences — the event sampler.
+Accumulates positive and negative standardized diffs separately (`S+ = max(0, S+ + z)`,
+`S- = min(0, S- + z)`) and records an event — then resets both — whenever either side
+breaches `threshold` standard-deviation units, i.e. the *level* has run `threshold`
+diff-sigmas from its last reset. Use it to sample bars where something actually
+happened instead of on the clock.
+
+- Returns: list of index labels where events fire (empty if none, or if the diffs are
+  degenerate).
+
+### `periodogram`
+
+```python
+periodogram(series) -> tuple[np.ndarray, np.ndarray]
+```
+
+Raw periodogram `(freq, power)`: demean, real FFT, `|X_f|^2 / n` at the `rfft`
+frequencies `0..0.5` in **cycles/bar** (a pure cycle of period `P` bars spikes at
+`1/P`). Inconsistent estimator (~100% per-bin relative variance) — eyeball peaks
+here, estimate levels with `spectral_density`.
+
+### `spectral_density`
+
+```python
+spectral_density(series, n_smooth: int = 7) -> tuple[np.ndarray, np.ndarray]
+```
+
+Daniell-smoothed periodogram `(freq, power)` — a consistent spectrum estimate.
+Averages each raw bin with its neighbours over a flat window of `n_smooth` bins
+(forced odd; edges handled by reflection): variance cut by ~1/m at the price of
+resolution smeared over m adjacent frequencies. Returns the raw periodogram
+unchanged when the series is shorter than the window.
+
+### `shannon_entropy`
+
+```python
+shannon_entropy(series, bins: int = 10, window: int = 100) -> pd.Series
+```
+
+Rolling Shannon entropy (bits): each window's values are histogrammed into `bins`
+equal-width bins over the *window's own* range and `H = -sum p_k log2 p_k` reported.
+High (near `log2(bins)`) = spread-out/unpredictable; low = concentrated, structured.
+Feed it returns, not levels. Series aligned to the input with `window-1` leading NaNs
+(NaN also for constant windows).
+
+### `kalman_filter`
+
+```python
+kalman_filter(y, process_var: float = 1e-5, obs_var: float = 1e-3) -> pd.Series
+```
+
+Local-level Kalman filter — the causal, adaptive moving average. A hidden random-walk
+level observed through noise; returns the a-posteriori level at each bar using only
+data through that bar, so it is safe to lag and trade on. The one real knob is the
+ratio `process_var/obs_var`: small = stiff/smooth, large = responsive; steady-state
+gain `~sqrt(process_var/obs_var)` (defaults give ~10 bars of effective memory).
+
+- Returns: filtered level Series aligned to `y` (NaN until the first finite
+  observation, which initialises the state).
+
+### `dynamic_beta`
+
+```python
+dynamic_beta(y, x, process_var: float = 1e-5, obs_var: float = 1e-3) -> pd.Series
+```
+
+Time-varying regression slope via a random-walk-coefficient Kalman filter:
+`y_t = beta_t * x_t + v` with `beta_t = beta_{t-1} + w` — the single-coefficient
+sibling of `kalman_hedge` (no intercept state; demean or use `kalman_hedge` when one
+is needed). Tracks a genuinely drifting exposure with `~sqrt(obs_var/process_var)`
+bars of lag instead of dragging a full rolling-OLS window. Starts diffuse
+(`beta_0 = 0`, `P_0 = 1`).
+
+- Returns: filtered beta Series (indexed like `y` when it is a Series).
+
+---
+
+## sim
+
+`edgekit.sim` — Monte-Carlo world-building: price-path models that each relax exactly
+one GBM lie (jumps, stochastic volatility, discrete-time clustering, regimes) plus the
+variance-reduction toolkit (antithetic pairs, control variates, quasi-Monte-Carlo).
+Discretisation is opinionated: GBM/Merton exponentiate exact log increments (no Euler
+drift bias, strictly positive paths); Heston uses full-truncation Euler. numpy +
+pandas only; every stochastic function takes `rng` and defaults to
+`edgekit.core.bootstrap_rng()` — identical seeds give identical worlds.
+
+### `gbm_paths`
+
+```python
+gbm_paths(s0: float, mu: float, sigma: float, t: float = 1.0, steps: int = 252,
+          n_paths: int = 1000, rng: np.random.Generator | None = None) -> np.ndarray
+```
+
+Geometric Brownian motion, exact log-space discretisation:
+`S_{k+1} = S_k * exp((mu - sigma^2/2) dt + sigma sqrt(dt) Z)` — exact in distribution
+at the grid points (`E[S_T] = s0*exp(mu*t)` regardless of step count), strictly
+positive. `mu`/`sigma` annualised; `t` in years.
+
+- Returns: `(n_paths, steps+1)` array; column 0 is `s0`.
+
+### `merton_paths`
+
+```python
+merton_paths(s0: float, mu: float, sigma: float, lam: float, jump_mu: float,
+             jump_sigma: float, t: float = 1.0, steps: int = 252,
+             n_paths: int = 1000, rng: np.random.Generator | None = None) -> np.ndarray
+```
+
+Merton jump-diffusion: GBM plus compound-Poisson log-jumps. Per step
+`N ~ Poisson(lam*dt)` jumps add `N(jump_mu*N, jump_sigma^2*N)` to the log increment
+(`lam` = jumps/year; negative `jump_mu` = crash model). Drift is *not*
+jump-compensated — turning jumps on visibly shifts the terminal mean (deliberate).
+
+- Returns: `(n_paths, steps+1)` array of strictly positive prices.
+
+### `heston_paths`
+
+```python
+heston_paths(s0: float, mu: float, v0: float, kappa: float, theta: float, xi: float,
+             rho: float, t: float = 1.0, steps: int = 252, n_paths: int = 1000,
+             rng: np.random.Generator | None = None) -> tuple[np.ndarray, np.ndarray]
+```
+
+Heston stochastic volatility via full-truncation Euler: `dv = kappa(theta - v)dt +
+xi sqrt(v) dW_v`, `corr(dW_s, dW_v) = rho` (equities: `rho < 0`, the leverage
+effect). `max(v, 0)` is used in both drift and diffusion — the least-biased simple
+Euler fix.
+
+- Returns: `(S, V)` — prices and variances, each `(n_paths, steps+1)`; `V[:, 0] = v0`,
+  `V >= 0` everywhere.
+
+### `garch_paths`
+
+```python
+garch_paths(mu: float, omega: float, alpha: float, beta: float, n: int = 1000,
+            n_paths: int = 100, rng: np.random.Generator | None = None) -> np.ndarray
+```
+
+GARCH(1,1) *return* paths (not prices) — volatility clustering in discrete time:
+`sigma_t^2 = omega + alpha*eps_{t-1}^2 + beta*sigma_{t-1}^2`, gaussian shocks. The
+recursion starts at the unconditional variance `omega/(1-alpha-beta)` so paths are
+stationary from bar one. Raises `ValueError` unless `alpha + beta < 1`.
+
+- Returns: `(n_paths, n)` array of returns — compound them yourself for equity curves.
+
+### `regime_switching_paths`
+
+```python
+regime_switching_paths(mu: tuple[float, float] = (0.0008, -0.0005),
+                       sigma: tuple[float, float] = (0.008, 0.025),
+                       p_stay: tuple[float, float] = (0.98, 0.95),
+                       n: int = 1000, n_paths: int = 100,
+                       rng: np.random.Generator | None = None) -> tuple[np.ndarray, np.ndarray]
+```
+
+Two-state Markov regime-switching returns: state 0 draws `N(mu[0], sigma[0]^2)`,
+state 1 draws `N(mu[1], sigma[1]^2)`; each bar the chain stays with probability
+`p_stay[state]`, else flips. Defaults = quiet drift-up vs volatile drift-down with
+sticky transitions. All paths start in state 0.
+
+- Returns: `(returns, states)`, both `(n_paths, n)`; `states` an int array of 0/1.
+
+### `antithetic`
+
+```python
+antithetic(n: int, d: int = 1, rng: np.random.Generator | None = None) -> np.ndarray
+```
+
+Antithetic standard normals: the second half is the negated first half, so every odd
+sample moment is exactly zero (even `n`) and monotone estimators get negatively
+correlated pairs — variance reduction for free. Odd `n` truncates the last pair.
+
+- Returns: `(n, d)` array; rows `i` and `i + n//2` sum to zero for even `n`.
+
+### `control_variate`
+
+```python
+control_variate(y, x, x_true_mean: float) -> dict
+```
+
+Control-variate estimator of `E[y]` using a correlated `x` with known mean:
+`beta = cov(y,x)/var(x)`, `y_cv = y - beta*(x - x_true_mean)` — unbiased with variance
+shrunk by `1 - corr(y,x)^2`. Classic use: price an exotic with the analytic-BS
+vanilla on the same paths as the control.
+
+- Returns: `{"estimate", "beta", "var_reduction"}` (`var_reduction` = fraction of
+  variance removed, 0 → useless, →1 perfect).
+
+### `halton`
+
+```python
+halton(n: int, d: int = 1) -> np.ndarray
+```
+
+Halton low-discrepancy sequence: `n` points in `(0,1)^d`, dimension `j` the van der
+Corput radical-inverse in the `j`-th prime base. Fills the cube evenly, so running
+means converge like `log(n)/n` instead of `1/sqrt(n)`. Deterministic (no `rng`);
+index starts at 1 so 0 never appears. Beyond ~10 dimensions the high-base coordinates
+correlate — scramble or use fewer dims.
+
+- Returns: `(n, d)` array, every entry strictly inside (0, 1).
+
+### `quasi_normals`
+
+```python
+quasi_normals(n: int, d: int = 1) -> np.ndarray
+```
+
+Quasi-random standard normals: `halton` pushed through the normal inverse-CDF
+(Acklam, from `edgekit.risk`). The low-discrepancy structure survives the monotone
+transform — quasi-Monte-Carlo convergence on smooth payoffs. Deterministic; `(n, d)`
+array, all values finite.
 
 ---
 
@@ -642,6 +999,183 @@ grid = cost_stress(run)          # {1.0: {...}, 2.0: {...}, 3.0: {...}}
 
 ---
 
+## microstructure
+
+`edgekit.microstructure` — liquidity and flow-toxicity estimators read off plain
+close/high/low/volume bars (no order book required). Two families: **spread
+estimators** (`roll_spread`, `corwin_schultz`) recover the effective bid-ask spread
+from price dynamics alone; **impact/toxicity estimators** (`amihud`, `kyle_lambda`,
+`vpin`) measure how much price a unit of volume buys and how one-sided the flow is.
+Rolling outputs at bar `t` use only bars `<= t` — `core.lag` before a strategy acts.
+numpy + pandas only (normal CDF via `math.erf`).
+
+### `tick_rule`
+
+```python
+tick_rule(close) -> np.ndarray
+```
+
+Tick-rule trade signs: +1 after an uptick, -1 after a downtick, carried forward on no
+change (first bar defaults to +1). The classic aggressor-side proxy without quotes.
+
+- Returns: array of +1.0/-1.0, same length as the input.
+
+### `roll_spread`
+
+```python
+roll_spread(close) -> float
+```
+
+Roll (1984) effective spread `2*sqrt(-cov(dp_t, dp_{t-1}))`: bid-ask bounce makes
+successive price changes negatively autocorrelated, and under iid bounce that
+autocovariance equals `-s^2/4`.
+
+- Returns: spread in *price units*, or `nan` when the autocovariance is non-negative
+  (the model has nothing to say — pretending otherwise would fabricate a spread).
+
+### `corwin_schultz`
+
+```python
+corwin_schultz(high, low) -> pd.Series
+```
+
+Corwin-Schultz (2012) two-day high-low spread estimator: the one-day squared log
+range contains variance + spread while the two-day range contains twice the variance
+but the *same* spread — differencing them isolates the spread without quotes.
+
+- Returns: Series of proportional (fractional) spreads indexed like the input, first
+  element NaN, negatives clipped to 0.
+
+### `amihud`
+
+```python
+amihud(close, volume, window: int = 21) -> pd.Series
+```
+
+Amihud (2002) illiquidity: rolling mean of `|return| / dollar volume`, scaled by
+1e6 — how much absolute return one currency unit of trading moves. High Amihud =
+thin market.
+
+- Returns: Series indexed like the input, NaN until the window fills.
+
+### `kyle_lambda`
+
+```python
+kyle_lambda(close, volume, window: int = 63) -> pd.Series
+```
+
+Kyle's lambda: rolling OLS slope of price change on signed volume (net flow proxied
+as `tick_rule(close) * volume`), i.e. `cov(dP, sv)/var(sv)` over the window — the
+price of adverse selection, in price-per-unit-volume. Bigger lambda, dearer size.
+
+- Returns: Series of rolling slopes, NaN until the window fills.
+
+### `vpin`
+
+```python
+vpin(close, volume, n_buckets: int = 50, window: int = 50) -> pd.Series
+```
+
+VPIN — Volume-synchronised Probability of INformed trading (Easley et al.), in
+[0, 1]. Bulk volume classification splits each bar's volume into buy/sell fractions
+`Phi(z)` / `1 - Phi(z)` (z = standardised price change); volume accumulates into
+`total_volume/n_buckets`-sized buckets, each contributing `|buys - sells|/bucket
+volume`; VPIN is the mean over the trailing `window` buckets. Note the defaults
+(50/50) yield a single reading at the end of the sample — use more buckets or a
+shorter window for a time series.
+
+- Returns: Series indexed like the input — NaN until `window` buckets complete, then
+  the latest VPIN carried forward between bucket closes.
+
+---
+
+## execution
+
+`edgekit.execution` — optimal execution: every function is a point on the trade-off
+between trading fast (pay impact) and trading slow (wear timing risk). Almgren-Chriss
+optimal liquidation, the TWAP/VWAP benchmark schedules, the square-root impact law
+(the capacity input of `metrics.capacity_estimate`), and Perold's implementation-
+shortfall scorecard. numpy + pandas only.
+
+### `ACResult` (dataclass)
+
+```python
+ACResult(trajectory: np.ndarray, expected_cost: float, cost_variance: float, kappa: float)
+```
+
+Almgren-Chriss solution bundle: `trajectory` = shares still held at each of the `n+1`
+schedule times (`trajectory[0] == x0`, `trajectory[-1] == 0`); `expected_cost` =
+expected temporary-impact cost in currency; `cost_variance` = variance of that cost
+from price risk while inventory remains; `kappa` = the decay rate
+`sqrt(lam*sigma^2/eta)` shaping the trajectory.
+
+### `almgren_chriss`
+
+```python
+almgren_chriss(x0: float, t: float, n: int, sigma: float, eta: float, lam: float) -> ACResult
+```
+
+Almgren-Chriss (2000) optimal liquidation: minimise `E[cost] + lam*Var[cost]` for
+selling `x0` shares over horizon `t` in `n` slices, linear temporary impact `eta`,
+arithmetic volatility `sigma`. Solution `x_j = x0 * sinh(kappa*(T - t_j)) /
+sinh(kappa*T)` with `kappa = sqrt(lam*sigma^2/eta)`; `lam = 0` recovers the
+risk-neutral straight line (TWAP), larger `lam`/`sigma` front-loads. Raises
+`ValueError` for `n < 1`.
+
+- Returns: `ACResult` (`expected_cost = (eta/tau)*sum(n_j^2)`;
+  `cost_variance = sigma^2*tau*sum(x_j^2)`).
+
+### `sqrt_impact`
+
+```python
+sqrt_impact(q: float, adv: float, sigma_daily: float, c: float = 1.0) -> float
+```
+
+Square-root market impact `c * sigma_daily * sqrt(q/adv)`: trading a fraction of ADV
+moves price by ~one daily vol times the square root of that participation — the most
+robust empirical law in execution, and concave (capacity dies slowly, then suddenly).
+
+- Returns: expected impact as a positive return fraction (0.001 = 10 bps).
+
+### `twap_schedule`
+
+```python
+twap_schedule(qty: float, n: int) -> np.ndarray
+```
+
+Time-weighted schedule: `qty` split into `n` equal child orders — the
+zero-information benchmark. Returns a length-`n` array summing to `qty`; raises
+`ValueError` for `n < 1`.
+
+### `vwap_schedule`
+
+```python
+vwap_schedule(qty: float, volume_profile) -> np.ndarray
+```
+
+Volume-weighted schedule: child orders proportional to an expected volume profile
+(any scale — only proportions matter), keeping participation rate flat. Returns an
+array shaped like `volume_profile` summing to `qty`; raises `ValueError` on a
+non-positive total profile.
+
+### `implementation_shortfall`
+
+```python
+implementation_shortfall(decision_price, fill_prices, fill_qtys, side: int = 1,
+                         arrival_price: float | None = None) -> dict
+```
+
+Perold's implementation shortfall in bps of the decision price, decomposed so blame
+lands in the right place: `delay_bps` (decision → arrival: hesitation),
+`execution_bps` (arrival → average fill: spread + impact), `total_bps` = their exact
+sum. Signs follow `side` (+1 buy / -1 sell): positive is always *cost*.
+`arrival_price` defaults to `decision_price` (delay collapses to 0). Raises
+`ValueError` on empty/mismatched fills.
+
+- Returns: `{"total_bps", "delay_bps", "execution_bps", "avg_fill"}`.
+
+---
+
 ## metrics
 
 `edgekit.metrics` — performance metrics, one honest home for the `stats`/`mets`/`st`
@@ -731,6 +1265,515 @@ wins — the dual-constraint sizing.
 from edgekit import dd_matched_size
 info = dd_matched_size(daily_r, dd_budget=0.10, account=100_000, daily_cap=0.03)
 ```
+
+### `mae_mfe`
+
+```python
+mae_mfe(trades: pd.DataFrame, bars: pd.DataFrame) -> pd.DataFrame
+```
+
+Per-trade Maximum Adverse / Favorable Excursion in R, scanned from the bars between
+`entry_time` and `exit_time` (inclusive) and divided by `stop_dist` (long: adverse =
+entry − min(low), favorable = max(high) − entry; short mirrored; excursions floored
+at 0). The stop/target design tool: winners with MAE rarely beyond 0.4R = stop too
+wide; MFE routinely 3R with 1R exits = target too tight. Expects the canonical trade
+frame (`entry_time`, `exit_time`, `entry`, `stop_dist`, `direction`/`dir`) plus an
+OHLC frame covering the span.
+
+- Returns: DataFrame indexed like `trades` with columns `mae_r`/`mfe_r` (NaN when no
+  bars overlap or `stop_dist` is not positive).
+
+### `edge_decay`
+
+```python
+edge_decay(r, dates=None, window: int = 50) -> pd.DataFrame
+```
+
+Rolling `window`-trade mean R with a 95% normal-approximation band
+(`mean ± 1.96*std/sqrt(window)`) — is the edge fading as the world adapts? The
+frame's `attrs["slope_t"]` carries the t-stat of regressing per-trade R on trade
+sequence number: decisively negative (< ~−2) means drift, not wiggle. Index is
+`dates` (as datetimes) when given, else trade number.
+
+- Returns: DataFrame with columns `mean_r, ci_lo, ci_hi` and `attrs["slope_t"]`.
+
+### `probabilistic_sharpe`
+
+```python
+probabilistic_sharpe(r, sr_benchmark: float = 0.0) -> float
+```
+
+Probabilistic Sharpe Ratio (Bailey & Lopez de Prado): P(true SR > benchmark),
+deflating the point Sharpe for short samples, skewness and kurtosis —
+`PSR = Phi((SR_hat - SR*)*sqrt(n-1) / sqrt(1 - g3*SR_hat + (g4-1)/4*SR_hat^2))` with
+the **non-annualised** per-period Sharpe. 0.95 = 95% confident the true Sharpe beats
+`sr_benchmark`; below ~0.9 the track record does not yet prove the edge.
+
+- Returns: probability in (0,1); NaN for degenerate input (n < 3 or zero variance).
+
+### `omega`
+
+```python
+omega(r, threshold: float = 0.0) -> float
+```
+
+Omega ratio: `sum(max(r - threshold, 0)) / sum(max(threshold - r, 0))` — the whole
+return distribution in one number, every moment included (a Sharpe blind spot for
+skewed strategies). Crosses 1 at the distribution's mean; `inf` when nothing falls
+below the threshold.
+
+### `turnover`
+
+```python
+turnover(weights: pd.DataFrame) -> float
+```
+
+Mean one-period turnover of a weights frame (rows = rebalance dates, columns =
+assets): average of `sum_i |Δw_i|`, both sides counted — 0.5 means half the book
+changes hands per period. Multiply by your per-unit cost to convert a paper Sharpe
+into a net one. First row excluded; returns 0.0 for fewer than two rows.
+
+### `capacity_estimate`
+
+```python
+capacity_estimate(edge_daily: float, sigma_daily: float, adv: float, c: float = 1.0) -> float
+```
+
+Strategy capacity: the trade size at which square-root impact eats the edge. Setting
+`c*sigma_daily*sqrt(q/adv) = edge_daily` gives `q* = adv * (edge_daily /
+(c*sigma_daily))^2` — halve the edge and capacity falls 4x. `edge_daily`/`sigma_daily`
+share units (fractional per day); `adv` and the result share units (shares, contracts
+or dollars).
+
+- Returns: `q*`; NaN for non-positive `sigma_daily`/`c`; 0 for a non-positive edge.
+
+---
+
+## risk
+
+`edgekit.risk` — tail-risk metrics: Value-at-Risk and Expected Shortfall (CVaR),
+drawdown shape, and extreme value theory (peaks-over-threshold). Sign convention
+(non-negotiable): **VaR/CVaR are returned as POSITIVE loss numbers**, and
+`cvar >= var` always for the same data/alpha. numpy + pandas only — the normal
+inverse-CDF is Acklam's rational approximation (`_norm_ppf`), not scipy.
+
+Core toolkit (signatures only; full docstrings in the source):
+
+```python
+value_at_risk(returns, alpha: float = 0.05, method: str = "historical") -> float   # historical|gaussian|cornish_fisher
+expected_shortfall(returns, alpha: float = 0.05, method: str = "historical") -> float   # historical|gaussian; alias `cvar`
+var_cvar(returns, alpha: float = 0.05, method: str = "historical") -> dict         # {"var", "cvar"}
+drawdown_series(equity) -> np.ndarray      # running DD as a positive fraction of peak
+ulcer_index(equity) -> float               # RMS of the drawdown series
+tail_ratio(returns, q: float = 0.05) -> float
+```
+
+### `gpd_fit`
+
+```python
+gpd_fit(losses, q: float = 0.95) -> dict
+```
+
+Fit a Generalized Pareto Distribution to threshold exceedances (peaks-over-threshold).
+Pickands-Balkema-de Haan: excesses over a high threshold converge to a GPD whose
+shape `xi` is the tail's fatness (`xi>0` power-law with tail index `1/xi`, `xi=0`
+exponential, `xi<0` finite endpoint). Estimation is closed-form probability-weighted
+moments (Hosking-Wallis 1987): `xi = 2 - a0/(a0 - 2*a1)`,
+`beta = 2*a0*a1/(a0 - 2*a1)` — well-behaved for any finite-variance tail
+(`xi < 1/2`). `losses` are POSITIVE loss numbers (use `-returns`); exceedances are
+`losses > quantile(q)`.
+
+- Returns: `{"xi", "beta", "threshold", "n_exceed"}`.
+- Raises `ValueError` with fewer than 5 exceedances, a degenerate PWM denominator, or
+  a non-positive fitted scale.
+
+### `evt_var_es`
+
+```python
+evt_var_es(returns, alpha: float = 0.01, q: float = 0.95) -> tuple[float, float]
+```
+
+EVT (POT) VaR and Expected Shortfall at confidence `1-alpha`: fit a GPD to the losses
+above the `q`-quantile (`gpd_fit`), then read the far quantile off the fitted tail —
+extrapolating *beyond* the sample where `value_at_risk` interpolates inside it. With
+tail fraction `p_u = n_exceed/n`: `VaR = u + (beta/xi)*((p_u/alpha)^xi - 1)` (the
+`xi→0` limit is `u + beta*ln(p_u/alpha)`), `ES = (VaR + beta - xi*u)/(1 - xi)`
+(infinite when `xi >= 1`). Both POSITIVE loss fractions; `es > var` for `xi < 1`.
+
+- Returns: `(var, es)`; `(0.0, 0.0)` for empty input.
+- Raises `ValueError` when `alpha >= p_u` (you are interpolating, not extrapolating —
+  lower `alpha` or `q`).
+
+### `hill`
+
+```python
+hill(losses, k: int | None = None) -> float
+```
+
+Hill estimator of the tail index `alpha` (a Pareto tail decays as `x^-alpha`), from
+the top `k` order statistics of the POSITIVE losses:
+`1/alpha_hat = mean_{i<=k} ln(x_(i)/x_(k+1))`. Small `alpha` = fat tail (moments of
+order `>= alpha` are infinite). `k` is the bias/variance dial; default
+`k = floor(sqrt(n))` — for serious work sweep `k` and look for the Hill-plot plateau.
+Reciprocal of the GPD shape: for a true Pareto, `alpha = 1/xi`.
+
+- Returns: `alpha_hat` (`inf` when ties at the top leave no measurable tail).
+- Raises `ValueError` with fewer than 3 positive losses.
+
+---
+
+## dependence
+
+`edgekit.dependence` — dependence beyond Pearson: rank correlation, elliptical
+copulas, empirical tail dependence, and the correlation minimum-spanning tree.
+Portfolios die in the corners, not the body: the **gaussian** copula has zero tail
+dependence (extremes asymptotically independent — the 2008 mistake), the **t** copula
+shares one chi-square shock across margins so everything crashes together with
+probability that does not vanish. numpy + pandas only (normal CDF via `math.erf`,
+Student-t CDF via a built-in incomplete-beta continued fraction).
+
+### `kendall_matrix`, `spearman_matrix`
+
+```python
+kendall_matrix(returns: pd.DataFrame) -> pd.DataFrame
+spearman_matrix(returns: pd.DataFrame) -> pd.DataFrame
+```
+
+Rank correlation matrices of the columns of `returns` (Kendall tau counts
+concordant/discordant pairs; Spearman is Pearson on the ranks) — rank-based, so a
+single fat-tailed outlier cannot drag them the way it drags Pearson. Symmetric
+DataFrames with unit diagonal, columns preserved.
+
+### `Copula` (dataclass)
+
+```python
+Copula(family: str, corr: pd.DataFrame, df: float)
+```
+
+A fitted elliptical copula: `family` (`"gaussian"` or `"t"`), the correlation matrix
+`corr` (labels preserved), and degrees of freedom `df` (meaningful for the t family
+only; carried along regardless).
+
+### `fit_copula`
+
+```python
+fit_copula(returns: pd.DataFrame, family: str = "gaussian", df: float = 5.0) -> Copula
+```
+
+Fit an elliptical copula by rank inversion: Kendall's tau per pair mapped through the
+exact relation `rho = sin(pi/2 * tau)` (valid for both families), so the fit never
+touches the possibly fat-tailed marginals. The matrix is repaired to the nearest
+valid correlation (eigenvalue clip, unit diagonal) so it is always sample-able.
+Raises `ValueError` for an unknown family.
+
+### `sample_copula`
+
+```python
+sample_copula(cop: Copula, n: int, rng: np.random.Generator | None = None) -> pd.DataFrame
+```
+
+Draw `n` joint uniforms from a fitted copula (columns preserved). gaussian:
+correlated normals pushed through `Phi`; t: the same normals divided by a *shared*
+`sqrt(chi2_df/df)` shock per row (the sharing is where tail dependence comes from),
+pushed through the Student-t CDF. Feed the columns through your own marginal
+inverse-CDFs to get simulated returns. `rng` defaults to `core.bootstrap_rng()`.
+
+- Returns: `(n, N)` DataFrame of values strictly inside (0, 1).
+
+### `tail_dependence`
+
+```python
+tail_dependence(x, y, q: float = 0.05) -> dict
+```
+
+Empirical tail-dependence coefficients — do extremes co-occur? Rank-transforms both
+series to pseudo-uniforms `u = rank/(n+1)` and counts
+`lower = P(u_x <= q and u_y <= q)/q`, `upper = P(u_x > 1-q and u_y > 1-q)/q`. Under
+independence both ~`q`; under perfect dependence both 1. Pure counting, no model.
+
+- Returns: `{"lower", "upper"}` (both 0.0 for empty input).
+
+### `corr_mst`
+
+```python
+corr_mst(returns: pd.DataFrame) -> list[tuple[str, str, float]]
+```
+
+Minimum spanning tree of the correlation matrix (Prim's algorithm) on the metric
+`d = sqrt(2*(1-rho))` — the Mantegna skeleton of the market. Tightly clustered
+branches are one bet, not diversification.
+
+- Returns: list of `(name_a, name_b, rho)` edges — exactly `N-1` edges for `N >= 2`
+  columns (empty list otherwise); `rho` is the Pearson correlation of the kept pair.
+
+---
+
+## optimize
+
+`edgekit.optimize` — portfolio optimization: turn expected returns and a covariance
+matrix into weights. Closed-form Markowitz solutions plus the estimation-error-aware
+fixes (shrinkage, denoising, resampling, turnover penalties). **The closed-form
+solvers are unconstrained** — a negative weight is a short; add box/no-short
+constraints downstream. A near-singular `Σ` is ridge-repaired internally so inverses
+stay finite. numpy + pandas only; `returns` is T×N (columns = assets), weights come
+back as `np.ndarray` summing to 1.
+
+Core toolkit (signatures only; full docstrings in the source):
+
+```python
+sample_cov(returns) -> np.ndarray
+ledoit_wolf(returns) -> np.ndarray                 # shrinkage toward a scaled identity
+min_variance(cov) -> np.ndarray
+max_sharpe(mu, cov, rf: float = 0.0) -> np.ndarray
+mean_variance(mu, cov, risk_aversion: float = 1.0) -> np.ndarray
+efficient_frontier(mu, cov, n: int = 50) -> dict   # {"returns","vols","weights","sharpe"}
+risk_contributions(weights, cov) -> np.ndarray
+equal_risk_contribution(cov, iters: int = 200, tol: float = 1e-8) -> np.ndarray
+portfolio_vol(weights, cov) -> float
+portfolio_return(weights, mu) -> float
+```
+
+### `black_litterman`
+
+```python
+black_litterman(w_mkt, cov, views_p, views_q, tau: float = 0.05, delta: float = 2.5,
+                omega=None) -> dict
+```
+
+Black-Litterman posterior expected returns and the weights they imply. Start from the
+market-implied equilibrium returns `π = δ·Σ·w_mkt` and tilt toward linear views
+`P·μ = Q + ε` (`ε ~ N(0, Ω)`) via the closed-form Bayesian update
+`μ_bl = π + τΣPᵀ(PτΣPᵀ + Ω)⁻¹(Q − Pπ)`. `Ω` defaults to `τ·diag(PΣPᵀ)`
+(He-Litterman); a 1-D `omega` is treated as a diagonal. Weights come from the same
+utility that generated π (`w ∝ Σ⁻¹μ_bl/δ`), renormalised to sum 1. `views_p` is a
+K×N pick matrix, `views_q` length-K view returns; a Series `w_mkt` indexes `mu_bl`.
+
+- Returns: `{"mu_bl": Series/array, "w_bl": np.ndarray summing to 1}`.
+
+### `mp_denoise`
+
+```python
+mp_denoise(corr, n_obs: int) -> np.ndarray
+```
+
+Marchenko-Pastur denoising of a correlation matrix: eigenvalues below the MP noise
+edge `λ₊ = (1 + sqrt(N/n_obs))²` are replaced by their average (trace preserved),
+the matrix rebuilt and rescaled to unit diagonal. Pure noise collapses to the
+identity; signal eigenvalues/vectors pass through untouched; conditioning is fixed so
+`Σ⁻¹` downstream stops amplifying noise. Raises `ValueError` for non-positive
+`n_obs`.
+
+- Returns: the denoised N×N correlation matrix as `np.ndarray`.
+
+### `michaud_resample`
+
+```python
+michaud_resample(mu, cov, n_boot: int = 200, long_only: bool = True,
+                 rng=None) -> np.ndarray
+```
+
+Michaud resampled-efficiency weights — average the optimizer over its own estimation
+noise. Per bootstrap: draw a 120-period synthetic panel from `N(μ, Σ)` (eigen-factor
+transform), re-estimate `μ_b`/`Σ_b`, take the tangency direction `Σ_b⁻¹μ_b`, clip
+negatives when `long_only`, normalise (degenerate draws fall back to equal weight);
+average across `n_boot` draws and renormalise. Washes out corner solutions at the
+cost of a mild, deliberate shrink toward equal weight. `rng` defaults to
+`core.bootstrap_rng()`.
+
+- Returns: length-N weights summing to 1 (all `>= 0` when `long_only`).
+
+### `turnover_penalized`
+
+```python
+turnover_penalized(mu, cov, w_prev, gamma_tc: float = 1.0,
+                   risk_aversion: float = 2.5) -> np.ndarray
+```
+
+Fully-invested mean-variance weights with an L1 turnover penalty anchored at
+`w_prev`: `max_w wᵀμ − (λ/2)wᵀΣw − γ‖w − w_prev‖₁ s.t. 1ᵀw = 1`. The L1 kink absorbs
+small edges (no trade) so only conviction moves the book — `γ→∞` freezes the
+portfolio, `γ=0` recovers plain constrained mean-variance. Solved by proximal
+projected gradient (Lipschitz-safe step `1/(λ·λ_max(Σ))`, soft-threshold of the trade,
+projection onto the budget hyperplane; 5000 iterations / 1e-12 step stop).
+
+- Returns: length-N weights summing to 1 (long/short — add boxes downstream).
+
+---
+
+## factors
+
+`edgekit.factors` — regression and factor models with real inference (standard
+errors, t-stats): OLS, CAPM, multi-factor exposures, HAC (Newey-West) errors,
+Fama-MacBeth cross-sectional pricing, and event studies. numpy.linalg only — t-stats
+are reported against a large-sample normal. Re-exports `rolling_beta` from
+`edgekit.indicators`.
+
+Core toolkit (signatures only; full docstrings in the source):
+
+```python
+ols(y, X, add_const: bool = True) -> dict      # beta, se, tstat, r2, adj_r2, resid, fitted, n
+capm(asset_returns, market_returns, rf: float = 0.0, periods_per_year: float = 252.0) -> dict
+factor_exposures(asset_returns, factors) -> dict
+newey_west_se(X, resid, lags: int) -> np.ndarray   # HAC SEs per coefficient (Bartlett kernel)
+```
+
+### `newey_west`
+
+```python
+newey_west(x, lags: int | None = None) -> float
+```
+
+Newey-West (HAC) standard error of the MEAN of a series — the scalar companion to
+`newey_west_se`: `se² = (γ₀ + 2·Σ w_l·γ_l)/n` with Bartlett weights
+`w_l = 1 − l/(L+1)`. Positive autocorrelation inflates the long-run variance, so the
+NW se is LARGER than the iid `std/√n` and the honest t-stat smaller. `lags` defaults
+to the plug-in `floor(4·(n/100)^(2/9))`.
+
+- Returns: the se as a float (NaN for n < 2).
+
+### `fama_macbeth`
+
+```python
+fama_macbeth(returns: pd.DataFrame, characteristics: dict[str, pd.DataFrame]) -> dict
+```
+
+Fama-MacBeth (1973) two-pass regression: is a characteristic PRICED? Pass 1: per
+period, cross-sectional OLS of that period's returns on that period's characteristics
+(plus a constant) → per-period premia `γ_t`. Pass 2: the premium is the time-series
+mean of the `γ_t`, its `t_nw` the mean over its `newey_west` se — absorbing
+cross-sectional correlation and premium persistence. `returns` is T×N;
+`characteristics` maps name → T×N frame, aligned and **ALREADY LAGGED by the caller**
+(the function will happily price look-ahead if you feed it). Periods with too few
+non-NaN assets are skipped; raises `ValueError` if none survive.
+
+- Returns: `{"premia": Series, "t_nw": Series, "by_period": DataFrame}` — all
+  indexed/columned by `["const"] + characteristic names`.
+
+### `event_study`
+
+```python
+event_study(returns: pd.Series, events: list, window: tuple[int, int] = (-5, 10),
+            estimation: int = 60) -> dict
+```
+
+Event study in event time: does the event MOVE the return beyond its baseline? Per
+event, expected return = mean over the `estimation` bars ending just before the
+window opens; abnormal return = actual − expected, stacked per relative day.
+`aar` = average abnormal return per relative day; `car` = its running sum (a drift
+*before* 0 smells of leakage or anticipation); `t_car` = cross-sectional t-stat of
+per-event total CAR (overlapping windows are the caller's problem). `events` are
+index labels of `returns` (positional ints accepted as fallback); events without a
+full estimation + event window are dropped. Raises `ValueError` on a reversed window
+or when no event survives.
+
+- Returns: `{"aar": Series, "car": Series, "t_car": float, "n_events": int}`.
+
+---
+
+## options
+
+`edgekit.options` — option pricing and volatility-surface tools: Black-Scholes(-
+Merton) analytics, a CRR binomial lattice for American exercise, Merton
+jump-diffusion pricing, Gatheral's SVI smile, a delta-hedge Monte-Carlo, and
+variance-swap replication. numpy only — normal CDF via `math.erf`, SVI fitting via a
+built-in Nelder-Mead simplex, path randomness via `core.bootstrap_rng`.
+
+Core toolkit (signatures only; full docstrings in the source):
+
+```python
+norm_cdf(x)
+norm_pdf(x)
+bs_price(S, K, t, r, sigma, kind="call", q=0.0)
+bs_greeks(S, K, t, r, sigma, kind="call", q=0.0) -> dict
+implied_vol(price, S, K, t, r, kind="call", q=0.0, tol=1e-6, max_iter=100) -> float
+```
+
+### `binomial_tree`
+
+```python
+binomial_tree(s, k, t, r, sigma, n: int = 500, kind: str = "call", american: bool = True) -> float
+```
+
+Cox-Ross-Rubinstein binomial price — the workhorse for American exercise. Recombining
+lattice `u = e^{sigma*sqrt(dt)}`, `d = 1/u`, risk-neutral `p = (e^{r*dt} - d)/(u - d)`;
+with `american=True` each node takes `max(continuation, immediate exercise)`. The
+European price converges to `bs_price` at `O(1/n)`. Degenerate inputs (`t <= 0` or
+`sigma <= 0`) return intrinsic value. `t` in years, `sigma`/`r` annualised.
+
+- Returns: the option value at the root as a float.
+
+### `merton_price`
+
+```python
+merton_price(s, k, t, r, sigma, lam, jump_mu, jump_sigma, kind: str = "call", n_terms: int = 40) -> float
+```
+
+Merton (1976) jump-diffusion price by conditioning on the Poisson jump count: a
+Poisson-weighted series of Black-Scholes prices with jump-adjusted inputs
+(`sigma_n^2 = sigma^2 + n*jump_sigma^2/t`,
+`r_n = r - lam*kappa + n*ln(1+kappa)/t`, `kappa = e^{jump_mu + jump_sigma^2/2} - 1`).
+`lam <= 0` collapses exactly to `bs_price`. Downward jumps (`jump_mu < 0`) fatten the
+left tail, so OTM puts price above BS at the same diffusive vol — the model's whole
+point. `n_terms=40` is ample for any sane `lam*t`.
+
+### `svi_fit`
+
+```python
+svi_fit(log_moneyness, iv, t) -> dict
+```
+
+Fit Gatheral's raw SVI to one expiry's smile: total implied variance
+`w(k) = a + b*(rho*(k-m) + sqrt((k-m)^2 + sig^2))` over log-moneyness `k = ln(K/F)`.
+Minimises MSE in total-variance space via the built-in Nelder-Mead (no scipy) with
+soft penalties (`b >= 0`, `|rho| < 1`, `sig > 0`, `w > 0`) and a second restart from
+the first optimum. SVI parameters are notoriously degenerate — judge the fit by its
+curve (residuals), not parameter identity.
+
+- Returns: `{"a", "b", "rho", "m", "sig", "loss"}` (`loss` = terminal MSE in total
+  variance).
+
+### `svi_iv`
+
+```python
+svi_iv(params: dict, log_moneyness, t) -> np.ndarray
+```
+
+Evaluate an SVI fit back to implied vols: `iv(k) = sqrt(w(k)/t)`. `params` is the
+dict from `svi_fit`; `log_moneyness` scalar or array. Total variance is floored at 0
+before the root so an extrapolated wing cannot go complex.
+
+- Returns: ndarray of positive annualised vols.
+
+### `delta_hedge_sim`
+
+```python
+delta_hedge_sim(s0, k, t, r, sigma_real, sigma_hedge, steps: int = 52, n_paths: int = 2000,
+                kind: str = "call", rng: np.random.Generator | None = None) -> dict
+```
+
+Monte-Carlo P&L of a *short* option, BS-delta-hedged at the wrong (or right) vol:
+sell at `bs_price(sigma_hedge)`, rebalance to the `sigma_hedge` delta on each of
+`steps` dates while the world moves as a GBM at `sigma_real` (risk-neutral drift `r`,
+so vol is the only wedge); cash accrues at `r`. Hedging at the true vol leaves mean
+P&L ~0 with `1/sqrt(steps)` residual noise; `sigma_real > sigma_hedge` bleeds at rate
+`0.5*Gamma*S^2*(sigma_hedge^2 - sigma_real^2)` — the P&L engine of every
+vol-risk-premium trade. `rng` defaults to `core.bootstrap_rng()`.
+
+- Returns: `{"pnl": ndarray of per-path P&L, "mean", "std"}`.
+
+### `variance_swap_strike`
+
+```python
+variance_swap_strike(strikes, ivs, s, t, r: float = 0.0) -> float
+```
+
+Fair variance-swap strike `K_var` (in vol² units) by discrete static replication of
+the log contract — a `1/K²`-weighted strip of OTM options (the VIX construction):
+puts below `K0` (largest strike ≤ forward), calls above, put/call average at `K0`,
+plus the `(F/K0 - 1)²` correction. Options priced via `bs_price` at each strike's own
+iv — the model only converts quotes; the weighting does the replication. The strip
+should span well into both wings or the strike is biased low. Quote `sqrt(K_var)` to
+compare with vols.
 
 ---
 
@@ -829,6 +1872,72 @@ dd_throttle(returns, thresh: float = 0.04, factor: float = 0.5) -> pd.Series
 Halve risk while the equity curve is more than `thresh` below its peak (default: below 4%
 sizes at 0.5× until recovery). Path-dependent, applied sequentially. `returns` are
 per-period returns/P&L on a unit equity base.
+
+---
+
+## allocate
+
+`edgekit.allocate` — allocation as a multi-armed bandit over a panel of strategy
+returns: each column is an arm, each period a pull, and the allocator concentrates
+capital on the best arm *while still learning which one that is*. All weights are
+long-only convex combinations (sum to 1); apply them to the **next** period's returns
+— allocating period `t` money using period `t` returns is time travel. numpy + pandas
+only; `thompson` takes `rng` and defaults to `core.bootstrap_rng()`.
+
+### `thompson`
+
+```python
+thompson(returns: pd.DataFrame, n_draws: int = 2000, rng: np.random.Generator | None = None) -> pd.Series
+```
+
+Thompson-sampling weights: P(arm has the highest true mean), by posterior simulation.
+Each column gets the known-variance Normal posterior `N(mean, std/sqrt(n))` on its
+mean; `n_draws` joint samples are drawn and an arm's weight is the fraction of draws
+it wins. Exploration priced by posterior probability, no tuning knob.
+
+- Returns: Series indexed by column, non-negative, summing to 1.
+
+### `ucb`
+
+```python
+ucb(returns: pd.DataFrame, c: float = 2.0) -> pd.Series
+```
+
+Upper-confidence-bound weights: each arm scored `mean + c*std/sqrt(n)` — its
+plausible upside, so under-sampled arms keep getting looked at. Scores below zero are
+floored (an arm whose *optimistic* case still loses deserves nothing), the rest
+normalised. Bigger `c` = more exploration.
+
+- Returns: Series indexed by column, non-negative, summing to 1 (equal-weight if
+  every upper bound is <= 0).
+
+### `ewma_weights`
+
+```python
+ewma_weights(returns: pd.DataFrame, halflife: int = 63) -> pd.Series
+```
+
+Recency-weighted risk-adjusted weights: `max(ewma_mean, 0) / ewma_vol` — a fading
+Sharpe per arm, normalised — so an arm that stopped working bleeds weight at the pace
+of the `halflife` (default 63, about a quarter on dailies). Negative fading means are
+floored at zero (long-only capital allocation).
+
+- Returns: Series indexed by column, non-negative, summing to 1 (equal-weight if
+  every score is zero).
+
+### `regret`
+
+```python
+regret(returns: pd.DataFrame, weights: pd.DataFrame | None = None) -> pd.Series
+```
+
+Cumulative regret: the best-in-hindsight single arm's cumulative return minus the
+allocator's realised cumulative return, through time. The *shape* is the diagnosis:
+sub-linear (flattening) growth means the allocator found the best arm; linear growth
+means it never learned. `weights` (optional T×K, applied to same-period returns —
+the caller is responsible for having lagged them) defaults to equal weight.
+
+- Returns: Series indexed like `returns` of cumulative regret over time.
 
 ---
 
@@ -1136,6 +2245,79 @@ Distribution of days-to-pass (all phases) over the paths that pass.
 
 ---
 
+## monitor
+
+`edgekit.monitor` — live monitoring: deciding, with statistics agreed to *in
+advance*, when a strategy is dead. A CUSUM change-point detector, an expanding
+Probabilistic Sharpe track, a backtest-vs-live gap test, and a kill switch composing
+them into a single yes/no you committed to before the drawdown made you clever.
+numpy + pandas only (normal CDF via `math.erf`).
+
+### `cusum`
+
+```python
+cusum(r, k: float = 0.5, h: float = 4.0) -> dict
+```
+
+One-sided lower CUSUM on standardised returns (Page 1954): the statistic accumulates
+shortfall `S_t = max(0, S_{t-1} + (-z_t - k))`; `k` (in sigmas) forgives ordinary bad
+luck, and when `S_t > h` an alarm fires and the statistic resets (repeated
+deterioration → repeated alarms). Small persistent deterioration — the way edges
+actually die — trips it long before any single month looks remarkable. Tuning: `k` is
+half the shift you want to detect fastest; larger `h` trades speed for fewer false
+alarms.
+
+- Returns: `{"stat": Series of S_t (indexed like the cleaned input), "alarms": list
+  of index labels where an alarm fired}`.
+
+### `psr_monitor`
+
+```python
+psr_monitor(r, sr_benchmark: float = 0.0, min_obs: int = 20) -> pd.Series
+```
+
+Expanding Probabilistic Sharpe Ratio: at each bar, P(true Sharpe > `sr_benchmark`) on
+all returns so far, with the Bailey & Lopez de Prado skew/kurtosis penalty (per-period
+`SR = mean/std`, full kurtosis). A genuine edge drives the track toward 1 as evidence
+accumulates; a lucky backtest going live drifts toward 0.5 and below. `min_obs` is
+floored at 4 (skew/kurt need a few observations).
+
+- Returns: Series in [0, 1] indexed like the input, NaN before `min_obs` or where the
+  variance correction is degenerate.
+
+### `reconcile`
+
+```python
+reconcile(backtest_r, live_r) -> dict
+```
+
+Welch unequal-variance t-test on backtest vs live mean returns — is live just
+unlucky? `mean_gap` = backtest mean − live mean (positive = live underperforming);
+`p_value` is two-sided via the normal approximation (fine at monitoring sample sizes;
+at n < 30 treat as indicative). A small p-value says the gap is real — look for
+costs, slippage, or a dead edge, in that order. Raises `ValueError` with fewer than 2
+observations on either side.
+
+- Returns: `{"mean_gap", "t_stat", "p_value"}`.
+
+### `KillSwitch` (dataclass)
+
+```python
+KillSwitch(max_dd: float = 0.10, psr_floor: float = 0.05, cusum_h: float = 5.0,
+           cusum_k: float = 0.5)
+.check(live_r) -> dict
+```
+
+Pre-committed shutdown rules, checked mechanically against live returns: kill on a
+drawdown of the compounded live equity beyond `max_dd`, on the expanding PSR dropping
+below `psr_floor` (NaN — too little data — never triggers), or on any CUSUM alarm
+anywhere in the sample (a change-point in the past is not forgiven by a recent good
+week). Any single trigger is sufficient. If it says kill, kill.
+
+- `check` returns: `{"kill": bool, "reasons": list[str], "dd": float, "psr": float}`.
+
+---
+
 ## viz
 
 `edgekit.viz` — chart vocabulary for backtest results: matplotlib (Agg backend),
@@ -1287,7 +2469,12 @@ the R-multiple bar loop. The bundled strategies are deliberately plain, textbook
 they exist to exercise the engine and the validation gauntlet end-to-end, not as tuned
 edges. Bring your own strategy by subclassing `BaseStrategy`.
 
-`__all__`: `BaseStrategy, ORB, SmaCross`.
+Three panel/two-leg strategies (`PairsCoint`, `CsMomentum`, `Carry`) are **not**
+`BaseStrategy` subclasses — a two-legged position or a panel of weights doesn't fit
+the one-position bar loop, so they run their own vectorised `backtest`.
+
+`__all__`: `BaseStrategy, BollingerRevert, Carry, CsMomentum, HawkesBreakout, ORB,
+PairsCoint, SmaCross`.
 
 ### `BaseStrategy` (ABC)
 
@@ -1352,6 +2539,92 @@ trades = SmaCross().backtest(bars, warmup=210, bars_per_day=6)
 st = trade_stats(trades.r, dates=trades.date)
 ```
 
+### `BollingerRevert`
+
+```python
+BollingerRevert(n: int = 20, k: float = 2.0, atr_n: int = 20, stop_mult: float = 2.5)
+```
+
+Long-only mean reversion off the lower Bollinger band (`n`-bar SMA ± `k` rolling
+stds): yesterday's close below the lagged lower band buys with a `stop_mult`-ATR
+stop; exit at the lagged middle band (gap-aware fill) or on the hard stop
+(pessimistic on a gap-through). Long-only by design — band shorts on risk assets
+fight the drift. All indicators lagged one bar in `prepare`; `.backtest(bars)`
+inherited from `BaseStrategy`.
+
+### `HawkesBreakout`
+
+```python
+HawkesBreakout(kappa: float = 0.1, don_n: int = 20, q: float = 0.95,
+               q_win: int = 100, atr_n: int = 20, stop_mult: float = 2.0)
+```
+
+Donchian breakout gated by a Hawkes volatility filter: breakouts of the lagged
+`don_n` channel (long above the upper band, short below the lower, stop-order entries
+with gap-aware fills) are taken only while the lagged Hawkes intensity of
+`|log returns|` (decay `kappa`) sits above its rolling `q`-quantile over `q_win` bars
+— i.e. only when volatility is self-exciting and a range break has fuel. Risk is a
+`stop_mult`-ATR stop; exit is a trailing touch of the lagged channel midline.
+`.backtest(bars)` inherited.
+
+### `PairsCoint`
+
+```python
+PairsCoint(entry_z: float = 2.0, exit_z: float = 0.5, stop_z: float = 4.0,
+           lookback: int = 100, hedge: str = "kalman")
+.backtest(bars_a, bars_b, cost: CostModel | None = None,
+          bars_per_day: float = 1.0) -> pd.DataFrame
+```
+
+Cointegration pairs trading: a band trade on the z-score of a dynamically-hedged
+spread — `hedge="kalman"` (`timeseries.kalman_hedge`, default) or `"ols"`
+(`indicators.rolling_ols_hedge` over `lookback`). `bars_a` is the dependent leg (y),
+`bars_b` the hedge leg (x), aligned on their common index. Long spread when the
+lagged z falls through `-entry_z`, short at `+entry_z`; exit when z reverts inside
+`±exit_z`, stop beyond `±stop_z` (an open tail trade is discarded). **R is in
+z-units:** `r = dir*(z_exit - z_entry)/(stop_z - entry_z)`, so a full stop-out is -1R
+by construction; if `cost` is given it is charged in R against the spread's
+price-unit risk at entry. Every decision and mark uses z lagged one bar. Raises
+`ValueError` unless `0 <= exit_z < entry_z < stop_z`. Returns the canonical trade
+frame. Run `stationarity_report`/`half_life` on the spread first.
+
+### `CsMomentum`
+
+```python
+CsMomentum(lookback: int = 126, skip: int = 21, top_frac: float = 0.2,
+           rebalance: str = "ME")
+.backtest(prices: pd.DataFrame) -> dict
+```
+
+Cross-sectional momentum (Jegadeesh-Titman): signal at `t` is
+`p[t-skip]/p[t-lookback] - 1` (skipping the most recent `skip` bars, which tend to
+reverse); long the top `top_frac`, short the bottom, rebalanced on the last row of
+each calendar period (`"ME"` month-end, `"W"` weekly, ...). Weight rows are
+**long-short market-neutral**: `+1/(2k)` on each of the `k` winners, `-1/(2k)` on
+the losers — net ≈ 0, gross 1. Causality: the weights row at `t` is the target formed
+with information through `t`; the return at `t` accrues to `weights.shift(1)`.
+Raises `ValueError` unless `0 < top_frac <= 0.5`.
+
+- Returns: `{"weights": DataFrame, "returns": Series}` with `returns =
+  (weights.shift(1) * prices.pct_change()).sum(axis=1)`, aligned to `prices.index`.
+
+### `Carry`
+
+```python
+Carry(top_frac: float = 0.3, rebalance: str = "W")
+.backtest(prices: pd.DataFrame, carry: pd.DataFrame) -> dict
+```
+
+Cross-sectional carry: long what pays you to hold it, short what charges you. The
+`carry` panel (futures roll, FX rate differential, crypto funding — see
+`data.fetch_funding_rates`) shares columns with `prices`, is reindexed onto the price
+rows and forward-filled (funding/roll data is sparser than prices); rank by the carry
+visible on each rebalance row (default weekly), long top / short bottom `top_frac`.
+Same market-neutral weight convention, causality, and `{"weights", "returns"}` return
+shape as `CsMomentum`. Supply `carry` stamped at observation time — a value must sit
+on the row where it became known, never earlier. Raises `ValueError` unless
+`0 < top_frac <= 0.5`.
+
 ---
 
 ## ml
@@ -1363,8 +2636,8 @@ cTrader cBot can evaluate with no sklearn. **`import edgekit.ml` needs only nump
 sklearn / xgboost / lightgbm (and yaml) are lazy-imported inside the functions that fit
 models, so you only pay when you actually fit.
 
-`__all__` includes submodules (`config, export, features, labeling, metrics, models,
-splits`) and re-exported symbols listed below.
+`__all__` includes submodules (`config, export, features, importance, labeling,
+metrics, models, splits`) and re-exported symbols listed below.
 
 ### ml.config
 
@@ -1549,6 +2822,67 @@ from edgekit.ml import best_threshold, ev_at, trade_metrics
 thr, ev = best_threshold(val_proba, val_r, min_trades=10)   # never tune on the test block
 mean_r, n = ev_at(test_proba, test_r, thr)
 ```
+
+### ml.importance
+
+Feature importance and probability post-processing — the Lopez de Prado ladder:
+**MDI** (fast, biased, in-sample), **MDA** (permute one feature OOS — expensive,
+honest), **SFI** (one feature at a time — immune to substitution effects). Only
+believe a feature that survives MDA *and* SFI. The `splits` argument everywhere is an
+iterable of `(train_idx, test_idx)` integer-position pairs — hand it the purged
+walk-forward from `ml.splits`; plain KFold quietly inflates every number. sklearn is
+never imported here: fitted models / factories arrive from the caller (see
+`ml.models.make_model`).
+
+- **`mdi`**
+  ```python
+  mdi(model, feature_names) -> pd.Series
+  ```
+  Mean decrease in impurity — the in-sample tree importance, normalised to sum 1.
+  `model` is a fitted ensemble exposing `feature_importances_` (raw sklearn estimator
+  or a `ModelWrapper` around one). Substitution-biased and in-sample: a first look
+  only. Raises `ValueError` on a name/importance length mismatch.
+
+- **`mda`**
+  ```python
+  mda(model_factory, X: pd.DataFrame, y, splits, rng: np.random.Generator | None = None) -> pd.DataFrame
+  ```
+  Mean decrease in accuracy — permutation importance, out of sample, per split: fit
+  `model_factory()` (a zero-arg callable, e.g. `lambda: make_model("hgb")`) on each
+  train block, score the test block by mean Bernoulli log-likelihood, then permute
+  one test column at a time and record `base_score - permuted_score`. `rng` defaults
+  to `core.bootstrap_rng()`. Returns a DataFrame indexed by feature with columns
+  `mean` and `std` across splits — positive mean = the feature helps out of sample.
+
+- **`sfi`**
+  ```python
+  sfi(model_factory, X: pd.DataFrame, y, splits) -> pd.Series
+  ```
+  Single-feature importance: fit the model on ONE feature at a time per split and
+  average the OOS mean log-likelihood — no twin to lean on, so substitution effects
+  vanish. Returns a Series indexed by feature (input column order); slowest of the
+  trio (features × splits fits) — confirm the shortlist, don't screen hundreds.
+
+- **`bet_size_from_prob`**
+  ```python
+  bet_size_from_prob(p, n_classes: int = 2) -> np.ndarray
+  ```
+  Turn a class probability into a signed bet size in `[-1, 1]` (Lopez de Prado):
+  `z = (p - 1/n_classes)/sqrt(p*(1-p))`, `size = 2*Phi(z) - 1`. No edge
+  (`p = 1/n_classes`) sizes to exactly 0; conviction grows monotonically and
+  saturates instead of jumping at a hard threshold. Scalar or array in; always an
+  ndarray out (`p` of exactly 0/1 maps to -1/+1). Sizes only mean anything if `p` is
+  calibrated — check `calibration_curve` first.
+
+- **`calibration_curve`**
+  ```python
+  calibration_curve(y_true, p_pred, bins: int = 10) -> pd.DataFrame
+  ```
+  Reliability-diagram data: bins `p_pred` into `bins` equal-width buckets over
+  `[0, 1]` and reports, per non-empty bucket, `p_mean`, `frac_pos` and `n`. A
+  calibrated model tracks the diagonal; points below it are over-confidence — which
+  turns `bet_size_from_prob` into over-betting. Raises `ValueError` on a length
+  mismatch. Returns a DataFrame with columns `p_mean, frac_pos, n` in bin order.
 
 ### ml.export
 

@@ -10,11 +10,21 @@ subclassing ``BaseStrategy``.
 from __future__ import annotations
 
 from .base import BaseStrategy
+from .bollinger import BollingerRevert
+from .carry import Carry
+from .cs_momentum import CsMomentum
+from .hawkes_breakout import HawkesBreakout
 from .orb import ORB
+from .pairs import PairsCoint
 from .sma_cross import SmaCross
 
 __all__ = [
     "BaseStrategy",
+    "BollingerRevert",
+    "Carry",
+    "CsMomentum",
+    "HawkesBreakout",
     "ORB",
+    "PairsCoint",
     "SmaCross",
 ]

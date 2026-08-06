@@ -257,3 +257,180 @@ def portfolio_vol(weights, cov) -> float:
 def portfolio_return(weights, mu) -> float:
     """Portfolio expected return ``wᵀμ``."""
     return float(_vec(weights) @ _vec(mu))
+
+
+# --------------------------------------------------------------------------- #
+# estimation-error-aware extensions
+# --------------------------------------------------------------------------- #
+from .core import bootstrap_rng  # noqa: E402  (appended section; keeps the header untouched)
+
+
+def black_litterman(w_mkt, cov, views_p, views_q, tau: float = 0.05, delta: float = 2.5,
+                    omega=None) -> dict:
+    """Black-Litterman posterior expected returns and the weights they imply.
+
+    The fix for max-Sharpe's garbage-in problem: instead of inventing ``μ`` from thin
+    air, start from the returns the *market already prices in* — reverse-optimise the
+    market portfolio, ``π = δ·Σ·w_mkt`` — and tilt it toward your views by exactly as
+    much as you trust them. Views are linear: ``P·μ = Q + ε``, one row of ``P`` per
+    view (e.g. ``[1,0,0]`` = "asset 1 returns Q₁", ``[1,-1,0]`` = "asset 1 beats
+    asset 2 by Q₁"), with view noise ``ε ~ N(0, Ω)``. The Bayesian update is closed
+    form::
+
+        μ_bl = π + τΣPᵀ (PτΣPᵀ + Ω)⁻¹ (Q − Pπ)
+
+    ``τ`` scales the prior uncertainty around π (small = the equilibrium is trusted),
+    and ``Ω`` (default ``τ·diag(PΣPᵀ)`` — He-Litterman) scales the view uncertainty.
+    A huge ``Ω`` (zero confidence) collapses μ_bl back to π and the weights back to
+    the market; tightening ``Ω`` pulls holdings toward the view. Weights come from the
+    same utility that generated π, ``w ∝ Σ⁻¹μ_bl/δ``, renormalised to sum 1.
+
+    ``w_mkt`` : length-N market-cap weights (Series or array; a Series indexes μ_bl).
+    ``views_p`` : K×N pick matrix. ``views_q`` : length-K view returns.
+    Returns ``{"mu_bl": Series/array, "w_bl": np.ndarray summing to 1}``.
+    """
+    w = _vec(w_mkt)
+    sigma = np.asarray(cov, dtype=float)
+    p = np.atleast_2d(np.asarray(views_p, dtype=float))
+    qv = _vec(views_q)
+    pi = delta * sigma @ w                            # market-implied (equilibrium) returns
+    ts = tau * sigma
+    if omega is None:
+        omega = np.diag(np.diag(p @ ts @ p.T))        # He-Litterman: confidence ∝ view variance
+    else:
+        omega = np.asarray(omega, dtype=float)
+        if omega.ndim == 1:
+            omega = np.diag(omega)
+    a = p @ ts @ p.T + omega
+    mu_bl = pi + ts @ p.T @ np.linalg.solve(a, qv - p @ pi)
+    w_bl = _inv(sigma) @ mu_bl / delta
+    w_bl = w_bl / w_bl.sum()
+    if isinstance(w_mkt, pd.Series):
+        mu_bl = pd.Series(mu_bl, index=w_mkt.index)
+    return {"mu_bl": mu_bl, "w_bl": w_bl}
+
+
+def mp_denoise(corr, n_obs: int) -> np.ndarray:
+    """Marchenko-Pastur denoising of a correlation matrix.
+
+    Random matrix theory says the eigenvalues of an N×N correlation matrix estimated
+    from ``n_obs`` iid observations of *pure noise* fall inside the Marchenko-Pastur
+    bulk, whose upper edge is ``λ₊ = (1 + √(N/n_obs))²``. Everything under λ₊ is
+    indistinguishable from sampling noise; only eigenvalues above it carry signal
+    (market mode, real factors). The denoise: eigen-decompose, replace every
+    eigenvalue below λ₊ by the *average* of those noise eigenvalues (preserving the
+    trace rather than zeroing directions), rebuild, and rescale to unit diagonal so
+    the result is again a correlation matrix.
+
+    On pure noise every eigenvalue is in the bulk, their mean is ``trace/N = 1``, and
+    the output collapses to the identity — exactly right, because pure noise carries
+    no dependence worth acting on. Signal eigenvalues/vectors pass through untouched.
+    The floor also fixes conditioning: no near-zero eigenvalue survives, so ``Σ⁻¹``
+    downstream (:func:`max_sharpe`, :func:`black_litterman`) stops amplifying noise.
+
+    ``corr`` : N×N correlation matrix. ``n_obs`` : sample size T it was estimated from.
+    Returns the denoised N×N correlation matrix as ``np.ndarray``.
+    """
+    c = np.asarray(corr, dtype=float)
+    n = c.shape[0]
+    if n_obs <= 0:
+        raise ValueError("n_obs must be positive")
+    lam_plus = (1.0 + np.sqrt(n / n_obs)) ** 2
+    eigval, eigvec = np.linalg.eigh(c)
+    noise = eigval < lam_plus
+    if noise.any():
+        eigval = eigval.copy()
+        eigval[noise] = eigval[noise].mean()          # keep the trace, kill the structure
+    d = (eigvec * eigval) @ eigvec.T
+    scale = np.sqrt(np.outer(np.diag(d), np.diag(d)))
+    d = d / np.where(scale == 0, 1.0, scale)
+    np.fill_diagonal(d, 1.0)
+    return d
+
+
+def michaud_resample(mu, cov, n_boot: int = 200, long_only: bool = True,
+                     rng=None) -> np.ndarray:
+    """Michaud resampled-efficiency weights — average the optimizer over its own noise.
+
+    Mean-variance weights are a violently discontinuous function of ``μ`` and ``Σ``;
+    tiny estimation error produces wildly different corner solutions. Michaud's fix is
+    brute-force Bayesian: treat ``(μ, Σ)`` as the truth of a data-generating process,
+    simulate many alternate histories from it, re-optimise on each history's *sample*
+    estimates, and average the resulting weights. The average washes out the corner
+    solutions and yields smooth, diversified allocations at the cost of a (mild,
+    deliberate) shrink toward equal weight.
+
+    Scheme per bootstrap: draw a 120-period synthetic return panel from
+    ``N(μ, Σ)`` (eigen-factor transform — no scipy), re-estimate ``μ_b`` and ``Σ_b``
+    (:func:`sample_cov`), take the tangency direction ``Σ_b⁻¹μ_b``; with
+    ``long_only`` clip negatives to zero; normalise to sum 1 (degenerate draws fall
+    back to equal weight); average across ``n_boot`` draws and renormalise.
+
+    ``rng`` defaults to the repo-wide seeded :func:`edgekit.core.bootstrap_rng`, so
+    results are reproducible. Returns length-N weights summing to 1 (all ``>= 0``
+    when ``long_only``).
+    """
+    rng = rng if rng is not None else bootstrap_rng()
+    m = _vec(mu)
+    c = np.asarray(cov, dtype=float)
+    n = m.size
+    eigval, eigvec = np.linalg.eigh(c)
+    factor = eigvec * np.sqrt(np.clip(eigval, 0.0, None))   # L with LLᵀ = Σ
+    t_sim = 120
+    acc = np.zeros(n)
+    for _ in range(n_boot):
+        x = rng.standard_normal((t_sim, n)) @ factor.T + m
+        w = _inv(sample_cov(x)) @ x.mean(axis=0)            # tangency direction on the resample
+        if long_only:
+            w = np.clip(w, 0.0, None)
+        s = w.sum()
+        acc += w / s if abs(s) > 1e-12 else np.full(n, 1.0 / n)
+    w = acc / n_boot
+    return w / w.sum()
+
+
+def turnover_penalized(mu, cov, w_prev, gamma_tc: float = 1.0,
+                       risk_aversion: float = 2.5) -> np.ndarray:
+    """Mean-variance weights with an L1 turnover penalty anchored at ``w_prev``.
+
+    Solves (fully invested)::
+
+        max_w  wᵀμ − (λ/2)·wᵀΣw − γ·‖w − w_prev‖₁     s.t.  1ᵀw = 1
+
+    The L1 term prices the *transaction costs of moving*: γ is your linear cost per
+    unit turnover in the same units as μ. Because L1 is kinked at zero trade, small
+    edges get absorbed (no trade) and only conviction moves the book — γ→∞ freezes
+    the portfolio at ``w_prev``, γ=0 recovers the plain constrained mean-variance
+    solution.
+
+    Scheme (documented per spec): proximal projected gradient. Each iteration is
+    (1) an ascent step on the smooth utility, gradient ``μ − λΣw``, with fixed step
+    ``1/(λ·λ_max(Σ))`` (the Lipschitz-safe choice); (2) the exact prox of the L1
+    term — soft-thresholding the *trade* ``w − w_prev`` by ``step·γ``; (3) Euclidean
+    projection onto the budget hyperplane ``1ᵀw = 1`` (subtract the mean violation).
+    Steps 2-3 applied sequentially are an approximation of the joint prox, standard
+    practice for this composite and exact in both limits (γ=0 and γ→∞) — at γ=0 it
+    is plain projected gradient, at large γ ``w_prev`` (if it sums to 1) is a fixed
+    point. Stops on a 1e-12 step or 5000 iterations.
+
+    Returns length-N weights summing to 1 (long/short — add boxes downstream).
+    """
+    m = _vec(mu)
+    c = np.asarray(cov, dtype=float)
+    w0 = _vec(w_prev)
+    n = m.size
+    lam_max = float(np.linalg.eigvalsh(c).max())
+    step = 1.0 / (risk_aversion * max(lam_max, 1e-12))
+    thresh = step * gamma_tc
+    w = w0 + (1.0 - w0.sum()) / n                     # start feasible
+    for _ in range(5000):
+        v = w + step * (m - risk_aversion * (c @ w))  # ascent on the smooth part
+        d = v - w0
+        d = np.sign(d) * np.maximum(np.abs(d) - thresh, 0.0)  # prox of γ‖·‖₁ around w_prev
+        w_new = w0 + d
+        w_new = w_new + (1.0 - w_new.sum()) / n       # project onto 1ᵀw = 1
+        if np.max(np.abs(w_new - w)) < 1e-12:
+            w = w_new
+            break
+        w = w_new
+    return w

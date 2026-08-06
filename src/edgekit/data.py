@@ -611,3 +611,160 @@ def hashed_parquet_cache(key_parts, builder: Callable[[], pd.DataFrame],
             "hashed_parquet_cache needs the optional 'pyarrow' dependency "
             "(pip install pyarrow)") from e
     return df
+
+
+# --- funding rates ------------------------------------------------------------
+
+def _parse_funding_rates(rows: list) -> pd.DataFrame:
+    """Parse Binance futures ``/fundingRate`` rows into a one-column ``rate`` frame.
+
+    Each row is ``{"symbol", "fundingTime" (ms), "fundingRate" (str), ...}``.
+    Returns a frame indexed by ``time_utc`` (tz-naive UTC ``DatetimeIndex``, sorted
+    ascending, de-duplicated keep-first) with a single float ``rate`` column — the
+    per-interval funding fraction (~every 8h on Binance; longs pay shorts when
+    positive). Pure and offline-testable, like every parser in this module.
+    """
+    if not rows:
+        return pd.DataFrame({"rate": pd.Series(dtype=float)},
+                            index=pd.DatetimeIndex([], name="time_utc"))
+    idx = pd.to_datetime([int(r["fundingTime"]) for r in rows], unit="ms")
+    df = pd.DataFrame({"rate": [float(r["fundingRate"]) for r in rows]},
+                      index=pd.DatetimeIndex(idx, name="time_utc"))
+    df = df.sort_index()
+    return df[~df.index.duplicated(keep="first")]
+
+
+def fetch_funding_rates(symbol: str = "BTCUSDT", limit: int = 1000) -> pd.DataFrame:
+    """Fetch perpetual funding-rate history from Binance futures (keyless).
+
+    Hits ``https://fapi.binance.com/fapi/v1/fundingRate`` for ``symbol`` (at most
+    ``limit`` <= 1000 most-recent settlements, ~8h apart => ~333 days per call)
+    through the shared stdlib :func:`_http_get` transport. Funding is the carry of a
+    perpetual: the periodic payment that pins the perp to spot — the natural input
+    to :class:`edgekit.strategy.Carry` on a crypto universe.
+
+    Returns a frame indexed by ``time_utc`` (tz-naive UTC) with one float ``rate``
+    column (parsing lives in :func:`_parse_funding_rates`). Offline or blocked, this
+    raises a clear :class:`ConnectionError` instead of an opaque urllib traceback.
+    """
+    url = (f"https://fapi.binance.com/fapi/v1/fundingRate?symbol={symbol}"
+           f"&limit={int(limit)}")
+    try:
+        body = _http_get(url)
+    except Exception as e:
+        raise ConnectionError(
+            f"fetch_funding_rates: could not reach the Binance futures API "
+            f"({url}) — offline, blocked, or rate-limited: {e}") from e
+    return _parse_funding_rates(json.loads(body))
+
+
+# --- information-driven bars (volume / dollar / imbalance) --------------------
+
+def _bar_volume_col(df: pd.DataFrame) -> str:
+    """The volume column of a bar frame — ``volume`` (fetch contract) or
+    ``tick_volume`` (loader contract), whichever is present."""
+    for c in ("volume", "tick_volume"):
+        if c in df.columns:
+            return c
+    raise ValueError(
+        f"bar sampling needs a 'volume' or 'tick_volume' column; have {list(df.columns)}")
+
+
+def _agg_buckets(df: pd.DataFrame, bucket_id: np.ndarray, vol_col: str) -> pd.DataFrame:
+    """Aggregate source bars per bucket id with the only correct OHLCV reduction
+    (first/max/min/last/sum). Each output bar is stamped with the timestamp of the
+    LAST source bar in its bucket — the moment the bar completed, so acting on a bar
+    at its own timestamp never reads the future."""
+    g = df.groupby(bucket_id)
+    out = pd.DataFrame({
+        "open": g["open"].first(),
+        "high": g["high"].max(),
+        "low": g["low"].min(),
+        "close": g["close"].last(),
+        "volume": g[vol_col].sum(),
+    })
+    ts = df.index.to_series().groupby(bucket_id).last()
+    out.index = pd.DatetimeIndex(ts.to_numpy(), name="time_utc")
+    return out
+
+
+def volume_bars(df: pd.DataFrame, threshold: float) -> pd.DataFrame:
+    """Resample time bars into **volume bars**: one bar per ``threshold`` units traded.
+
+    Clock bars sample the market at arbitrary times; volume bars sample it by
+    activity, so busy periods produce many bars and dead ones few — returns per bar
+    are closer to i.i.d. (the López de Prado argument for information-driven bars).
+    A source bar joins the bucket open when it arrives; the bar whose volume carries
+    the running total across a multiple of ``threshold`` closes the bucket. The
+    final partial bucket is kept, so the bar count is ``≈ total_volume/threshold``.
+
+    ``df`` is an OHLC-contract frame with a ``volume``/``tick_volume`` column;
+    ``threshold`` is in the same units. Returns OHLCV bars stamped at completion time.
+    """
+    if threshold <= 0:
+        raise ValueError("threshold must be positive")
+    df = as_ohlc(df)
+    vc = _bar_volume_col(df)
+    w = df[vc].to_numpy(float)
+    cum_before = np.cumsum(w) - w                    # cumulative volume BEFORE each row
+    bucket = np.floor(cum_before / float(threshold)).astype(int)
+    return _agg_buckets(df, bucket, vc)
+
+
+def dollar_bars(df: pd.DataFrame, threshold: float) -> pd.DataFrame:
+    """Resample time bars into **dollar bars**: one bar per ``threshold`` of value traded.
+
+    Like :func:`volume_bars` but the running total is ``close * volume`` — traded
+    value, not unit count. This is the more stable choice across long histories:
+    when the price 10x-es, a fixed unit-volume threshold silently 10x-es the value
+    per bar, while a dollar threshold keeps bars economically comparable. Same
+    bucketing and completion-time stamping as :func:`volume_bars`; the final partial
+    bucket is kept.
+    """
+    if threshold <= 0:
+        raise ValueError("threshold must be positive")
+    df = as_ohlc(df)
+    vc = _bar_volume_col(df)
+    w = df["close"].to_numpy(float) * df[vc].to_numpy(float)
+    cum_before = np.cumsum(w) - w
+    bucket = np.floor(cum_before / float(threshold)).astype(int)
+    return _agg_buckets(df, bucket, vc)
+
+
+def imbalance_bars(df: pd.DataFrame, threshold: float) -> pd.DataFrame:
+    """Resample time bars into **imbalance bars**: close a bar when the absolute
+    signed-volume imbalance since the bar opened reaches ``threshold``.
+
+    Each source bar's volume is signed by the tick rule
+    (:func:`edgekit.microstructure.tick_rule` — +1 on an uptick, -1 on a downtick,
+    carry-forward on no change) and accumulated; when ``|Σ sign·volume|`` crosses
+    ``threshold`` the bar closes and the accumulator resets. One-sided flow — the
+    footprint of informed trading — mints bars quickly; balanced churn does not, so
+    these bars oversample exactly the periods where prices are being pushed. The
+    final partial bucket is kept.
+
+    ``edgekit.microstructure`` is imported lazily so ``import edgekit.data`` never
+    depends on it; a missing module raises a clear ImportError here instead.
+    """
+    if threshold <= 0:
+        raise ValueError("threshold must be positive")
+    try:
+        from .microstructure import tick_rule
+    except ImportError as e:  # pragma: no cover - depends on module availability
+        raise ImportError(
+            "imbalance_bars needs edgekit.microstructure.tick_rule; "
+            "the edgekit.microstructure module is not available") from e
+    df = as_ohlc(df)
+    vc = _bar_volume_col(df)
+    sv = np.asarray(tick_rule(df["close"].to_numpy(float)), float) * df[vc].to_numpy(float)
+    n = len(df)
+    bucket = np.zeros(n, dtype=int)
+    b = 0
+    run = 0.0
+    for i in range(n):
+        run += sv[i]
+        bucket[i] = b
+        if abs(run) >= threshold:                    # this row completes the bar
+            b += 1
+            run = 0.0
+    return _agg_buckets(df, bucket, vc)

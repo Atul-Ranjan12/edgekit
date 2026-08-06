@@ -11,7 +11,7 @@ works without the ``[ml]`` extra — you only pay when you actually fit a model.
 """
 from __future__ import annotations
 
-from . import config, export, features, labeling, metrics, models, splits
+from . import config, export, features, importance, labeling, metrics, models, splits
 from .config import LabelConfig, ModelConfig, SessionConfig, WalkForwardConfig
 from .export import (
     MetaLabeler,
@@ -23,15 +23,17 @@ from .export import (
     tree_predict_proba,
 )
 from .features import build_features
+from .importance import bet_size_from_prob, calibration_curve, mda, mdi, sfi
 from .labeling import triple_barrier, uniqueness_weights
 from .metrics import best_threshold, confusion, ev_at, safe_auc, trade_metrics
 from .models import ModelWrapper, make_model
 from .splits import PurgedKFold, time_inner_split, walk_forward_windows
 
 __all__ = [
-    "config", "export", "features", "labeling", "metrics", "models", "splits",
+    "config", "export", "features", "importance", "labeling", "metrics", "models", "splits",
     "LabelConfig", "ModelConfig", "SessionConfig", "WalkForwardConfig",
     "build_features",
+    "mdi", "mda", "sfi", "bet_size_from_prob", "calibration_curve",
     "triple_barrier", "uniqueness_weights",
     "walk_forward_windows", "PurgedKFold", "time_inner_split",
     "make_model", "ModelWrapper",

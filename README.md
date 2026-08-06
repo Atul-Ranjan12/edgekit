@@ -55,18 +55,29 @@ edges. Bring your own strategy by subclassing `edgekit.strategy.BaseStrategy`.
 | Module | What it does |
 |---|---|
 | `core` | R-multiple + OHLC contract, `lag()`, Signal/Trade, reproducible RNG |
-| `data` | load/fetch/resample/RTH-sessions/integrity/stitch/cache/splits |
+| `data` | load/fetch/resample/RTH-sessions/integrity/stitch/cache/splits · volume/dollar/imbalance bars · funding rates |
 | `indicators` | atr · adx · donchian · hawkes · rsi · zscore · rolling-OLS hedge · half-life |
+| `timeseries` | returns · vol · ACF · variance-ratio · Hurst · fracdiff · spectra · Kalman filter/beta · entropy · breaks |
+| `sim` | GBM · Merton jumps · Heston · GARCH · regime-switching paths · antithetic/control-variate/Halton |
 | `engine` | `run_bar_loop` (R workhorse + Strategy interface) · `run_backtest` (prop-firm) |
 | `costs` | CostModel (fraction & pips) · `cost_stress` ×1/2/3 |
-| `metrics` | trade_stats · equity_stats · sharpe/sortino/pf/max_dd/mar · dd-matched sizing |
+| `execution` | Almgren-Chriss · sqrt-impact law · TWAP/VWAP schedules · implementation shortfall |
+| `microstructure` | Roll & Corwin-Schultz spreads · Amihud · Kyle lambda · VPIN · tick rule |
+| `metrics` | trade_stats · equity_stats · sharpe/sortino/pf/max_dd/mar · MAE/MFE · PSR · edge decay · capacity |
+| `risk` | VaR/CVaR (historical, Gaussian, Cornish-Fisher) · **EVT** (GPD, Hill) · drawdown shape |
+| `dependence` | rank correlations · Gaussian/t copulas · tail dependence · correlation MST |
 | `sizing` | risk_parity · hrp · vol_target · cppi · dd_throttle · size_to_dd |
+| `allocate` | online allocation — Thompson sampling · UCB · EWMA weights · regret |
+| `optimize` | mean-variance · efficient frontier · ERC · Ledoit-Wolf · Black-Litterman · MP denoising |
+| `factors` | OLS/CAPM · factor exposures · Fama-MacBeth · Newey-West · event studies |
 | `validation` | **the gauntlet** — permutation · pbo/cscv · deflated-sharpe · walk-forward · is-it-beta |
-| `strategy` | `BaseStrategy` ABC + illustrative templates (ORB · SmaCross) |
+| `strategy` | `BaseStrategy` ABC + templates (ORB · SmaCross · BollingerRevert · HawkesBreakout · PairsCoint · CsMomentum · Carry) |
 | `portfolio` | book combination · allocation sweep + OOS · correlation |
 | `challenge` | prop-firm simulator (FTMO / CFT / BrightFunded) · pass-rate · days-to-pass |
+| `monitor` | live-vs-backtest — CUSUM drift · PSR monitor · reconciliation · kill switch |
+| `options` | Black-Scholes + Greeks · binomial trees · Merton jumps · SVI smile · variance swaps · hedge sim |
 | `viz` / `report` | matplotlib charts + themes · self-contained HTML reports |
-| `ml` | features · triple-barrier labels · purged walk-forward · models · **cloud-safe tree export** |
+| `ml` | features · triple-barrier labels · purged walk-forward · models · feature importance · **cloud-safe tree export** |
 
 ## The validation gauntlet
 

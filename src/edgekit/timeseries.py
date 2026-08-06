@@ -548,3 +548,211 @@ def hmm_two_state(x, iters: int = 100, seed: int = 0) -> dict:
     prob = gamma[:, 1]
     states = (prob > 0.5).astype(int)
     return {"states": states, "means": means, "vars": var, "trans": trans, "prob": prob}
+
+
+# ---- fractional differencing / structural breaks --------------------------------
+
+
+def fracdiff(series: pd.Series, d: float, threshold: float = 1e-4) -> pd.Series:
+    """Fixed-width fractional differencing — FFD (Lopez de Prado, AFML ch. 5).
+
+    Integer differencing (``d=1``) makes a price stationary but throws away *all* of
+    its memory; ML features built on plain returns forget where the level is. FFD
+    interpolates: apply the binomial expansion of ``(1-B)^d`` with a **fixed-width**
+    weight window, truncating once ``|w_k| < threshold``. ``d=0`` returns the series
+    unchanged, ``d=1`` reduces to the first difference, and ``0<d<1`` yields a series
+    that is (closer to) stationary yet still highly correlated with the original
+    level — memory kept, unit root shed. In practice you sweep ``d`` upward and stop
+    at the smallest value whose output passes an ADF test.
+
+    Weights follow the recursion ``w_0 = 1``, ``w_k = -w_{k-1} * (d - k + 1) / k``.
+    Returns a Series aligned to the input with ``width-1`` leading NaNs (the warmup
+    of the fixed window); NaNs inside the input contaminate a full window downstream.
+    """
+    s = pd.Series(series).astype(float)
+    w = [1.0]
+    k = 1
+    while k <= len(s):
+        w_k = -w[-1] * (d - k + 1.0) / k
+        if abs(w_k) < threshold:
+            break
+        w.append(w_k)
+        k += 1
+    wts = np.array(w)
+    width = len(wts)
+    vals = s.to_numpy()
+    out = np.full(len(s), np.nan)
+    if len(s) >= width:
+        # convolve flips the kernel, so 'valid' mode computes sum_k w_k * x_{t-k} exactly
+        out[width - 1:] = np.convolve(vals, wts, mode="valid")
+    return pd.Series(out, index=s.index)
+
+
+def cusum_breaks(series, threshold: float = 5.0) -> list:
+    """Symmetric CUSUM filter on standardized first differences (event sampler).
+
+    Accumulates positive and negative standardized diffs separately — ``S+ = max(0,
+    S+ + z_t)``, ``S- = min(0, S- + z_t)`` — and records an event (then resets both)
+    whenever either side breaches ``threshold`` standard-deviation units. Because the
+    diffs telescope, a breach means the *level* has run ``threshold`` diff-sigmas from
+    its last reset low/high: a structural move, not one noisy bar. On stationary noise
+    the level is range-bound so the filter stays quiet; around a genuine mean shift it
+    fires immediately.
+
+    Returns the list of index labels at which events fire (empty if none). Use it to
+    sample bars where something actually happened instead of on the clock.
+    """
+    s = pd.Series(series).astype(float)
+    dz = s.diff().dropna()
+    sd = float(dz.std())
+    if not np.isfinite(sd) or sd <= 0:
+        return []
+    events = []
+    s_pos = s_neg = 0.0
+    for idx, z in ((i, v / sd) for i, v in dz.items()):
+        s_pos = max(0.0, s_pos + z)
+        s_neg = min(0.0, s_neg + z)
+        if s_pos > threshold or s_neg < -threshold:
+            events.append(idx)
+            s_pos = s_neg = 0.0
+    return events
+
+
+# ---- spectral analysis / entropy -------------------------------------------------
+
+
+def periodogram(series) -> tuple[np.ndarray, np.ndarray]:
+    """Raw periodogram of a series: ``(freq, power)`` with freq in **cycles/bar**.
+
+    Demeans, takes the real FFT and returns ``|X_f|^2 / n`` at the ``rfft``
+    frequencies ``0 .. 0.5``. A pure cycle of period ``P`` bars spikes at frequency
+    ``1/P`` (e.g. a 20-bar seasonal shows at 0.05). The raw periodogram is an
+    *inconsistent* estimator — each bin has ~100% relative variance no matter how
+    long the sample — so eyeball peaks here but estimate levels with
+    :func:`spectral_density`.
+    """
+    x = np.asarray(pd.Series(series).astype(float), float)
+    x = x[np.isfinite(x)]
+    n = len(x)
+    x = x - x.mean()
+    power = np.abs(np.fft.rfft(x)) ** 2 / max(n, 1)
+    freq = np.fft.rfftfreq(n, d=1.0)
+    return freq, power
+
+
+def spectral_density(series, n_smooth: int = 7) -> tuple[np.ndarray, np.ndarray]:
+    """Daniell-smoothed periodogram: ``(freq, power)`` — a consistent spectrum estimate.
+
+    Averages each raw periodogram bin with its neighbours over a flat window of
+    ``n_smooth`` bins (forced odd; edges handled by reflection). Averaging ``m``
+    roughly-independent bins cuts the estimator variance by ``~1/m`` at the price of
+    smearing resolution over ``m`` adjacent frequencies — the classic
+    bias/variance dial. Use the raw :func:`periodogram` to *locate* a sharp cycle and
+    this to *measure* the spectrum's shape.
+    """
+    freq, power = periodogram(series)
+    m = max(int(n_smooth) | 1, 1)  # force odd
+    if len(power) <= m:
+        return freq, power
+    padded = np.pad(power, m // 2, mode="reflect")
+    smooth = np.convolve(padded, np.ones(m) / m, mode="valid")
+    return freq, smooth
+
+
+def shannon_entropy(series, bins: int = 10, window: int = 100) -> pd.Series:
+    """Rolling Shannon entropy (bits) of the series binned within each window.
+
+    Each window's values are histogrammed into ``bins`` equal-width bins over the
+    *window's own* range and ``H = -sum p_k log2 p_k`` is reported. High entropy
+    (near ``log2(bins)``) means the recent distribution is spread out / unpredictable;
+    low entropy means mass is concentrated — a compressible, structured stretch.
+    Feed it returns (not levels): entropy of a trending level series is dominated by
+    the trend, not the information content.
+
+    Returns a Series aligned to the input with ``window-1`` leading NaNs.
+    """
+    s = pd.Series(series).astype(float)
+
+    def _ent(v: np.ndarray) -> float:
+        v = v[np.isfinite(v)]
+        if len(v) < 2 or v.max() == v.min():
+            return np.nan
+        counts, _ = np.histogram(v, bins=bins)
+        p = counts / counts.sum()
+        p = p[p > 0]
+        return float(-(p * np.log2(p)).sum())
+
+    return s.rolling(window).apply(_ent, raw=True)
+
+
+# ---- scalar Kalman filters -------------------------------------------------------
+
+
+def kalman_filter(y, process_var: float = 1e-5, obs_var: float = 1e-3) -> pd.Series:
+    """Local-level Kalman filter: the causal, adaptive moving average.
+
+    State model: a hidden level follows a random walk (``x_t = x_{t-1} + w``,
+    ``w ~ N(0, process_var)``) and we observe it through noise (``y_t = x_t + v``,
+    ``v ~ N(0, obs_var)``). The filter returns the a-posteriori mean of the level at
+    each bar using only data up to that bar — so unlike a centred smoother it is safe
+    to lag and trade on. The ratio ``process_var/obs_var`` is the only real knob:
+    small = stiff/smooth (trust the model), large = responsive (trust the data). The
+    steady-state gain is ``~sqrt(process_var/obs_var)``, i.e. defaults give an
+    effective memory of ~10 bars.
+
+    Returns the filtered level as a Series aligned to ``y`` (NaN until the first
+    finite observation, which initialises the state).
+    """
+    s = pd.Series(y).astype(float)
+    vals = s.to_numpy()
+    n = len(vals)
+    out = np.full(n, np.nan)
+    x = np.nan
+    p_cov = 1.0
+    for t in range(n):
+        if not np.isfinite(vals[t]):
+            continue
+        if not np.isfinite(x):
+            x = vals[t]                       # diffuse start on first observation
+            out[t] = x
+            continue
+        p_cov += process_var                  # predict
+        gain = p_cov / (p_cov + obs_var)      # update
+        x = x + gain * (vals[t] - x)
+        p_cov = (1.0 - gain) * p_cov
+        out[t] = x
+    return pd.Series(out, index=s.index)
+
+
+def dynamic_beta(y, x, process_var: float = 1e-5, obs_var: float = 1e-3) -> pd.Series:
+    """Time-varying regression slope via a random-walk-coefficient Kalman filter.
+
+    Observation ``y_t = beta_t * x_t + v`` with ``beta_t = beta_{t-1} + w`` — the
+    single-coefficient sibling of :func:`kalman_hedge` (no intercept state; demean or
+    use :func:`kalman_hedge` when one is needed). Where a rolling-OLS beta drags a
+    boxcar window behind it, this updates the slope bar-by-bar and forgets
+    exponentially, so a genuine drift in exposure (a beta walking from 0.5 to 1.5)
+    is tracked with ~``sqrt(obs_var/process_var)`` bars of lag rather than a full
+    window. Starts diffuse (``beta_0 = 0``, ``P_0 = 1``), so the first few estimates
+    converge quickly onto the data.
+
+    Returns the filtered beta as a Series (indexed like ``y`` when it is a Series).
+    """
+    ys = pd.Series(y).astype(float)
+    yv = ys.to_numpy()
+    xv = np.asarray(pd.Series(x).astype(float), float)
+    n = len(yv)
+    out = np.full(n, np.nan)
+    beta = 0.0
+    p_cov = 1.0
+    for t in range(n):
+        if not (np.isfinite(yv[t]) and np.isfinite(xv[t])):
+            out[t] = beta
+            continue
+        p_cov += process_var
+        denom = xv[t] * xv[t] * p_cov + obs_var
+        gain = p_cov * xv[t] / denom
+        beta = beta + gain * (yv[t] - beta * xv[t])
+        p_cov = (1.0 - gain * xv[t]) * p_cov
+        out[t] = beta
+    return pd.Series(out, index=ys.index)
