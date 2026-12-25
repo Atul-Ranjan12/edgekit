@@ -94,6 +94,13 @@ Run in order; stop believing at the first failure.
 8. **Parameter robustness** — `validation.param_sweep` (smooth plateau, not a knife-edge).
 9. **Honest forward** — haircut ×0.85 (edge decay) × ~0.75 (size-down).
 
+## Playground
+
+`edgekit.playground` is the harness behind the browser playground in edgekit-docs: it loads a strategy
+from source, simulates it with enforced stops and marked-to-market drawdown, audits it for look-ahead,
+and runs the gauntlet gate by gate, including a random-entry control (`random_twin`: same exits, same
+trade frequency and side mix, entries at random). Everything returns plain JSON-safe dicts.
+
 ## Design
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/BUILD_CONTRACT.md`](docs/BUILD_CONTRACT.md).

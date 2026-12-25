@@ -100,7 +100,7 @@ def infer_bars_per_year(index: pd.DatetimeIndex) -> float:
     """
     if len(index) < 3:
         return 252.0
-    step = np.median(np.diff(index.view("int64"))) / 1e9  # seconds
+    step = np.median(np.diff(index.as_unit("ns").asi8)) / 1e9  # seconds, whatever unit pandas chose
     if step <= 0:
         return 252.0
     return (365.25 * 24 * 3600) / step

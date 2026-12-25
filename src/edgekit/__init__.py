@@ -43,6 +43,7 @@ from . import (
     monitor,
     optimize,
     options,
+    playground,
     portfolio,
     report,
     risk,
@@ -172,7 +173,7 @@ __all__ = [
     # submodules
     "allocate", "challenge", "core", "costs", "data", "dependence", "engine", "execution",
     "factors", "indicators", "metrics", "microstructure", "ml", "monitor", "optimize",
-    "options", "portfolio", "report", "risk", "sim", "sizing", "strategy",
+    "options", "playground", "portfolio", "report", "risk", "sim", "sizing", "strategy",
     "timeseries", "validation", "viz",
     # optimize
     "min_variance", "max_sharpe", "efficient_frontier", "equal_risk_contribution",
