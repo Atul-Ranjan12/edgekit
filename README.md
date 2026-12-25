@@ -133,6 +133,22 @@ from source, simulates it with enforced stops and marked-to-market drawdown, aud
 and runs the gauntlet gate by gate, including a random-entry control (`random_twin`: same exits, same
 trade frequency and side mix, entries at random). Everything returns plain JSON-safe dicts.
 
+### What the harness knows (0.3.x)
+
+- **Adjustable pass marks.** Every threshold of the gauntlet lives in `edgekit.playground.RULES` and can be overridden per call (`rules={"perm_p_fail": 0.01}`) or in the playground's Settings. Changed marks are reported with the verdict.
+- **`regimes(code, bars)`** shows where a strategy earns and where it bleeds: trending or choppy, quiet or volatile, with or against the 200-bar trend, by holding time and by exit.
+- **`compare_change(code, bars, changes)`** tests a change the way a research desk would. A filter is compared with removing the same number of trades at random; anything else gets a bootstrap error bar.
+- **Entry-bar fills** are settled by the bar itself: an entry at the open that touches its stop is a loss; an entry inside a bar that then closes with the trade stays open.
+- **Deflated Sharpe** is charged against the best Sharpe that the counted number of no-skill tries would show over the same amount of data.
+
+### White paper
+
+*An Audit and Nine Tests* explains what each test of the gauntlet does, why it works, and how it performed on 300 simulated markets where the truth is known. Read it at https://www.edgekit.pro/whitepaper or open [`paper/gauntlet.pdf`](paper/gauntlet.pdf). The simulations and figures are reproducible:
+
+```bash
+python paper/experiments.py && python paper/figures.py
+```
+
 ## Design
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/BUILD_CONTRACT.md`](docs/BUILD_CONTRACT.md).

@@ -1,0 +1,405 @@
+{
+ "selection": {
+  "markets": 40,
+  "configs": 100,
+  "ns": [
+   1,
+   2,
+   5,
+   10,
+   20,
+   50,
+   100
+  ],
+  "in_sample": [
+   -0.37,
+   -0.14,
+   0.08,
+   0.2,
+   0.27,
+   0.38,
+   0.46
+  ],
+  "out_of_sample": [
+   -0.25,
+   -0.24,
+   -0.24,
+   -0.22,
+   -0.2,
+   -0.18,
+   -0.16
+  ],
+  "share_positive_single": 0.36
+ },
+ "lookahead": {
+  "honest": {
+   "sharpe": -1.003251306062075,
+   "total_r": -48.77219723183805,
+   "win_rate": 0.47684391080617494,
+   "n": 1166,
+   "audit": "pass",
+   "audit_says": "24 trades replayed with the future removed, and every indicator rebuilt at 6 cut points. Nothing changed."
+  },
+  "peeking": {
+   "sharpe": 1.8008653307402154,
+   "total_r": 83.66266582532245,
+   "win_rate": 0.5298184961106309,
+   "n": 1157,
+   "audit": "fail",
+   "audit_says": "P['s'] reads the future: its value 1 bar(s) back changes when later bars are removed."
+  }
+ },
+ "gauntlet": {
+  "tried_20": [
+   {
+    "trend": 0.0,
+    "n": 60,
+    "median_sharpe": -0.14891541758366905,
+    "looks_profitable": 0.36666666666666664,
+    "sharpe_above_1": 0.016666666666666666,
+    "killed": 1.0,
+    "unproven": 0.0,
+    "survived": 0.0,
+    "fail_by_gate": {
+     "causality": 0.0,
+     "sample": 0.0,
+     "costs": 0.75,
+     "consistency": 0.8,
+     "beta": 0.9166666666666666,
+     "plateau": 0.7,
+     "transfer": 0.0,
+     "random": 0.6,
+     "permutation": 0.8,
+     "deflated": 1.0
+    },
+    "killed_without": {
+     "causality": 1.0,
+     "sample": 1.0,
+     "costs": 1.0,
+     "consistency": 1.0,
+     "beta": 1.0,
+     "plateau": 1.0,
+     "transfer": 1.0,
+     "random": 1.0,
+     "permutation": 1.0,
+     "deflated": 0.9166666666666666
+    }
+   },
+   {
+    "trend": 0.06,
+    "n": 60,
+    "median_sharpe": 0.48068368835426956,
+    "looks_profitable": 0.8666666666666667,
+    "sharpe_above_1": 0.16666666666666666,
+    "killed": 0.9833333333333333,
+    "unproven": 0.016666666666666666,
+    "survived": 0.0,
+    "fail_by_gate": {
+     "causality": 0.0,
+     "sample": 0.0,
+     "costs": 0.26666666666666666,
+     "consistency": 0.5166666666666667,
+     "beta": 0.7166666666666667,
+     "plateau": 0.2,
+     "transfer": 0.0,
+     "random": 0.21666666666666667,
+     "permutation": 0.38333333333333336,
+     "deflated": 0.9833333333333333
+    },
+    "killed_without": {
+     "causality": 0.9833333333333333,
+     "sample": 0.9833333333333333,
+     "costs": 0.9833333333333333,
+     "consistency": 0.9833333333333333,
+     "beta": 0.9833333333333333,
+     "plateau": 0.9833333333333333,
+     "transfer": 0.9833333333333333,
+     "random": 0.9833333333333333,
+     "permutation": 0.9833333333333333,
+     "deflated": 0.7166666666666667
+    }
+   },
+   {
+    "trend": 0.09,
+    "n": 60,
+    "median_sharpe": 1.0783996417447075,
+    "looks_profitable": 1.0,
+    "sharpe_above_1": 0.5666666666666667,
+    "killed": 0.9166666666666666,
+    "unproven": 0.06666666666666667,
+    "survived": 0.016666666666666666,
+    "fail_by_gate": {
+     "causality": 0.0,
+     "sample": 0.0,
+     "costs": 0.03333333333333333,
+     "consistency": 0.08333333333333333,
+     "beta": 0.26666666666666666,
+     "plateau": 0.016666666666666666,
+     "transfer": 0.0,
+     "random": 0.016666666666666666,
+     "permutation": 0.05,
+     "deflated": 0.9166666666666666
+    },
+    "killed_without": {
+     "causality": 0.9166666666666666,
+     "sample": 0.9166666666666666,
+     "costs": 0.9166666666666666,
+     "consistency": 0.9166666666666666,
+     "beta": 0.9166666666666666,
+     "plateau": 0.9166666666666666,
+     "transfer": 0.9166666666666666,
+     "random": 0.9166666666666666,
+     "permutation": 0.9166666666666666,
+     "deflated": 0.26666666666666666
+    }
+   },
+   {
+    "trend": 0.12,
+    "n": 60,
+    "median_sharpe": 1.7884638247950706,
+    "looks_profitable": 1.0,
+    "sharpe_above_1": 0.9666666666666667,
+    "killed": 0.35,
+    "unproven": 0.3,
+    "survived": 0.35,
+    "fail_by_gate": {
+     "causality": 0.0,
+     "sample": 0.0,
+     "costs": 0.0,
+     "consistency": 0.016666666666666666,
+     "beta": 0.03333333333333333,
+     "plateau": 0.0,
+     "transfer": 0.0,
+     "random": 0.0,
+     "permutation": 0.0,
+     "deflated": 0.35
+    },
+    "killed_without": {
+     "causality": 0.35,
+     "sample": 0.35,
+     "costs": 0.35,
+     "consistency": 0.35,
+     "beta": 0.35,
+     "plateau": 0.35,
+     "transfer": 0.35,
+     "random": 0.35,
+     "permutation": 0.35,
+     "deflated": 0.05
+    }
+   },
+   {
+    "trend": 0.16,
+    "n": 60,
+    "median_sharpe": 3.2995165465627347,
+    "looks_profitable": 1.0,
+    "sharpe_above_1": 1.0,
+    "killed": 0.0,
+    "unproven": 0.05,
+    "survived": 0.95,
+    "fail_by_gate": {
+     "causality": 0.0,
+     "sample": 0.0,
+     "costs": 0.0,
+     "consistency": 0.0,
+     "beta": 0.0,
+     "plateau": 0.0,
+     "transfer": 0.0,
+     "random": 0.0,
+     "permutation": 0.0,
+     "deflated": 0.0
+    },
+    "killed_without": {
+     "causality": 0.0,
+     "sample": 0.0,
+     "costs": 0.0,
+     "consistency": 0.0,
+     "beta": 0.0,
+     "plateau": 0.0,
+     "transfer": 0.0,
+     "random": 0.0,
+     "permutation": 0.0,
+     "deflated": 0.0
+    }
+   }
+  ],
+  "tried_1": [
+   {
+    "trend": 0.0,
+    "n": 60,
+    "median_sharpe": -1.0510128528180382,
+    "looks_profitable": 0.05,
+    "sharpe_above_1": 0.0,
+    "killed": 1.0,
+    "unproven": 0.0,
+    "survived": 0.0,
+    "fail_by_gate": {
+     "causality": 0.0,
+     "sample": 0.0,
+     "costs": 1.0,
+     "consistency": 1.0,
+     "beta": 1.0,
+     "plateau": 0.95,
+     "transfer": 0.0,
+     "random": 0.9,
+     "permutation": 0.95,
+     "deflated": 1.0
+    },
+    "killed_without": {
+     "causality": 1.0,
+     "sample": 1.0,
+     "costs": 1.0,
+     "consistency": 1.0,
+     "beta": 1.0,
+     "plateau": 1.0,
+     "transfer": 1.0,
+     "random": 1.0,
+     "permutation": 1.0,
+     "deflated": 1.0
+    }
+   },
+   {
+    "trend": 0.06,
+    "n": 60,
+    "median_sharpe": -0.48507469005733606,
+    "looks_profitable": 0.21666666666666667,
+    "sharpe_above_1": 0.0,
+    "killed": 1.0,
+    "unproven": 0.0,
+    "survived": 0.0,
+    "fail_by_gate": {
+     "causality": 0.0,
+     "sample": 0.0,
+     "costs": 0.9833333333333333,
+     "consistency": 0.9666666666666667,
+     "beta": 1.0,
+     "plateau": 0.8,
+     "transfer": 0.0,
+     "random": 0.75,
+     "permutation": 0.7833333333333333,
+     "deflated": 1.0
+    },
+    "killed_without": {
+     "causality": 1.0,
+     "sample": 1.0,
+     "costs": 1.0,
+     "consistency": 1.0,
+     "beta": 1.0,
+     "plateau": 1.0,
+     "transfer": 1.0,
+     "random": 1.0,
+     "permutation": 1.0,
+     "deflated": 1.0
+    }
+   },
+   {
+    "trend": 0.09,
+    "n": 60,
+    "median_sharpe": 0.013095893489600163,
+    "looks_profitable": 0.5166666666666667,
+    "sharpe_above_1": 0.016666666666666666,
+    "killed": 0.9833333333333333,
+    "unproven": 0.016666666666666666,
+    "survived": 0.0,
+    "fail_by_gate": {
+     "causality": 0.0,
+     "sample": 0.0,
+     "costs": 0.8666666666666667,
+     "consistency": 0.8166666666666667,
+     "beta": 0.9166666666666666,
+     "plateau": 0.5333333333333333,
+     "transfer": 0.0,
+     "random": 0.48333333333333334,
+     "permutation": 0.48333333333333334,
+     "deflated": 0.9833333333333333
+    },
+    "killed_without": {
+     "causality": 0.9833333333333333,
+     "sample": 0.9833333333333333,
+     "costs": 0.9833333333333333,
+     "consistency": 0.9833333333333333,
+     "beta": 0.9833333333333333,
+     "plateau": 0.9833333333333333,
+     "transfer": 0.9833333333333333,
+     "random": 0.9833333333333333,
+     "permutation": 0.9833333333333333,
+     "deflated": 0.9166666666666666
+    }
+   },
+   {
+    "trend": 0.12,
+    "n": 60,
+    "median_sharpe": 0.8488692129592654,
+    "looks_profitable": 0.9166666666666666,
+    "sharpe_above_1": 0.36666666666666664,
+    "killed": 0.7,
+    "unproven": 0.21666666666666667,
+    "survived": 0.08333333333333333,
+    "fail_by_gate": {
+     "causality": 0.0,
+     "sample": 0.0,
+     "costs": 0.31666666666666665,
+     "consistency": 0.35,
+     "beta": 0.5,
+     "plateau": 0.1,
+     "transfer": 0.0,
+     "random": 0.08333333333333333,
+     "permutation": 0.08333333333333333,
+     "deflated": 0.7
+    },
+    "killed_without": {
+     "causality": 0.7,
+     "sample": 0.7,
+     "costs": 0.7,
+     "consistency": 0.7,
+     "beta": 0.7,
+     "plateau": 0.7,
+     "transfer": 0.7,
+     "random": 0.7,
+     "permutation": 0.7,
+     "deflated": 0.5166666666666667
+    }
+   },
+   {
+    "trend": 0.16,
+    "n": 60,
+    "median_sharpe": 2.282277429472695,
+    "looks_profitable": 1.0,
+    "sharpe_above_1": 1.0,
+    "killed": 0.016666666666666666,
+    "unproven": 0.08333333333333333,
+    "survived": 0.9,
+    "fail_by_gate": {
+     "causality": 0.0,
+     "sample": 0.0,
+     "costs": 0.0,
+     "consistency": 0.0,
+     "beta": 0.0,
+     "plateau": 0.0,
+     "transfer": 0.0,
+     "random": 0.0,
+     "permutation": 0.0,
+     "deflated": 0.016666666666666666
+    },
+    "killed_without": {
+     "causality": 0.016666666666666666,
+     "sample": 0.016666666666666666,
+     "costs": 0.016666666666666666,
+     "consistency": 0.016666666666666666,
+     "beta": 0.016666666666666666,
+     "plateau": 0.016666666666666666,
+     "transfer": 0.016666666666666666,
+     "random": 0.016666666666666666,
+     "permutation": 0.016666666666666666,
+     "deflated": 0.0
+    }
+   }
+  ]
+ },
+ "expected_max": {
+  "10": 2.15,
+  "20": 2.45,
+  "50": 2.8,
+  "100": 3.03,
+  "1000": 3.72
+ }
+}

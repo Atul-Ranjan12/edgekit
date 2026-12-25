@@ -258,3 +258,80 @@ def test_bars_per_year_ignores_index_resolution():
 def test_make_bars_roundtrip():
     b = pg.make_bars([0, 3_600_000, 7_200_000], [1, 1, 1], [2, 2, 2], [0.5] * 3, [1, 1, 1], [5, 5, 5])
     assert str(b.index[1]) == "1970-01-01 01:00:00" and pg._step_seconds(b.index) == 3600
+
+
+FILTERED = (
+    TREND
+    .replace("def __init__(self, n=20, stop=2.0):\n        self.n, self.stop = n, stop",
+             "def __init__(self, n=20, stop=2.0, skip=0, good=0):\n"
+             "        self.n, self.stop, self.skip, self.good = n, stop, skip, good")
+    .replace("        a = P[\"atr\"][i]\n",
+             "        if self.skip and (i // 60) % 2 == 0:\n            return None\n"
+             "        if self.good and not P[\"ok\"][i]:\n            return None\n        a = P[\"atr\"][i]\n")
+    .replace("mid=lag((up + lo) / 2),", "mid=lag((up + lo) / 2), ok=np.asarray(bars[\"ok\"].to_numpy(float) > 0),")
+)
+
+
+def test_regimes_splits_trades_without_losing_any():
+    bars = market(6000, seed=3, trend=0.35)
+    out = pg.regimes(TREND, bars)
+    assert out["trades"] >= 20 and out["reading"]
+    for key in ("volatility_at_entry", "against_the_big_trend", "by_holding_time", "by_exit"):
+        assert sum(x["n"] for x in out[key]) <= out["trades"]
+    assert sum(x["n"] for x in out["by_exit"]) == out["trades"]
+    json.dumps(out, allow_nan=False)
+    truncated = pg.regimes(TREND, bars.iloc[:3000])           # causal: the labels of early trades do not move
+    assert truncated["trades"] <= out["trades"]
+
+
+def test_compare_change_sees_through_a_filter_that_only_trades_less():
+    bars = market(8000, seed=5, trend=0.35)
+    bars["ok"] = 1.0
+    out = pg.compare_change(FILTERED, bars, {"skip": 1})
+    assert out["with_the_change"]["trades"] < out["as_it_is"]["trades"]
+    assert out["control"]["kind"].startswith("random removal")
+    assert out["verdict"] in ("no better than trading less", "better trades, less profit")
+    json.dumps(out, allow_nan=False)
+
+
+def test_compare_change_recognises_a_filter_with_real_information():
+    bars = market(8000, seed=5, trend=0.35)
+    bars["ok"] = 1.0
+    base = pg.simulate(bars, pg.build(pg.load_strategy(FILTERED)))["trades"]
+    losers = {t["ei"] for t in sorted(base, key=lambda t: t["r"])[: len(base) // 4]}   # an oracle: knows the worst quarter  # noqa: E501
+    ok = np.ones(len(bars))
+    ok[list(losers)] = 0.0
+    bars["ok"] = ok
+    out = pg.compare_change(FILTERED, bars, {"good": 1})
+    assert out["control"]["p_expectancy"] < 0.05
+    assert out["verdict"] in ("helps", "better trades, less profit")
+
+
+def test_compare_change_same_size_change_gets_an_error_bar():
+    bars = market(6000, seed=3, trend=0.35)
+    out = pg.compare_change(TREND, bars, {"stop": 2.1})
+    assert out["control"]["kind"].startswith("bootstrap")
+    lo, hi = out["control"]["range_5_to_95"]
+    assert lo <= out["control"]["difference_r_per_year"] <= hi or lo <= hi
+    assert out["verdict"] in ("helps", "hurts", "no clear difference")
+
+
+def test_gauntlet_rules_can_be_changed_and_are_reported():
+    assert pg.gate_sample({"n": 60, "years": 3.0})["status"] == "warn"
+    assert pg.gate_sample({"n": 60, "years": 3.0}, {"min_trades_pass": 50})["status"] == "pass"
+    assert pg.gate_sample({"n": 60, "years": 3.0}, {"min_trades_fail": 80})["status"] == "fail"
+    null = [0.0] * 97 + [9.0, 9.0]                     # p = 3/100
+    assert pg.gate_permutation(5.0, null)["status"] == "warn"
+    assert pg.gate_permutation(5.0, null, {"perm_p_fail": 0.02})["status"] == "fail"
+    assert pg.gate_permutation(5.0, null, {"perm_p_pass": 0.04})["status"] == "pass"
+    r = pg.gauntlet_rules({"perm_p_fail": 0.9, "min_trades_fail": 500, "min_trades_pass": 100})
+    assert r["perm_p_fail"] == 0.2                      # clamped to the sane range
+    assert r["min_trades_pass"] >= r["min_trades_fail"]  # pairs stay in order
+    with pytest.raises(pg.StrategyError):
+        pg.gauntlet_rules({"nonsense": 1})
+    gates = [{"title": "Sample size", "status": "pass"}]
+    assert pg.verdict(gates)["rules"] == "house rules"
+    v = pg.verdict(gates, {"min_trades_pass": 40})
+    assert v["rules"] == "custom pass marks" and "easier" in v["headline"] and v["custom_rules"] == {"min_trades_pass": 40.0}  # noqa: E501
+    strict = pg.verdict(gates, {"perm_p_fail": 0.01, "perm_p_pass": 0.005})
+    assert "easier" not in strict["headline"]

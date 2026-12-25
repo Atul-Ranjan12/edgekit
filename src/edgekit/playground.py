@@ -41,10 +41,70 @@ __all__ = [
     "gate_beta", "sweep_grid", "sweep_point", "gate_plateau", "perm_batch", "gate_permutation",
     "gate_deflated", "gate_transfer", "verdict", "holdout",
     "entry_profile", "random_twin", "random_batch", "gate_random",
+    "regimes", "compare_change", "RULES", "gauntlet_rules",
 ]
 
 WARMUP = 210
 DAY = 86_400.0
+
+
+# The pass marks of the gauntlet. Each can be changed; the defaults are the house rules.
+# (name: default, lowest allowed, highest allowed)
+_RULE_SPEC: dict[str, tuple[float, float, float]] = {
+    "min_trades_fail": (30, 5, 1000),          # fewer trades than this: nothing can be said
+    "min_trades_pass": (100, 10, 5000),        # fewer than this: a warning
+    "cost_fail_mult": (2.0, 1.0, 5.0),         # must stay profitable at this multiple of the cost
+    "cost_warn_mult": (3.0, 1.0, 10.0),        # a warning if it dies at this multiple
+    "min_cost_bps": (5.0, 0.5, 50.0),          # refuse to judge at a round-trip cost below this
+    "wf_blocks": (6, 3, 12),                   # how many time blocks the history is cut into
+    "wf_fail_below": (4, 1, 12),               # fail when fewer blocks than this made money
+    "wf_pass_from": (5, 1, 12),                # pass from this many profitable blocks
+    "alpha_t_pass": (2.0, 1.0, 4.0),           # t-statistic of the return left after market exposure
+    "alpha_t_warn": (1.3, 0.5, 4.0),
+    "plateau_profitable_fail": (0.7, 0.3, 1.0),   # share of neighbouring settings that must stay profitable
+    "plateau_profitable_pass": (0.9, 0.3, 1.0),
+    "plateau_keep_fail": (0.4, 0.1, 1.0),         # neighbours' median Sharpe as a share of the chosen point
+    "plateau_keep_pass": (0.65, 0.1, 1.0),
+    "perm_p_fail": (0.05, 0.005, 0.2),         # permutation p-value: fail at or above this
+    "perm_p_pass": (0.01, 0.001, 0.2),         # pass below this, a warning in between
+    "random_p_pass": (0.05, 0.005, 0.2),       # random-entry control
+    "random_p_warn": (0.15, 0.01, 0.5),
+    "dsr_pass": (0.95, 0.5, 0.999),            # deflated Sharpe probability
+    "dsr_warn": (0.80, 0.3, 0.999),
+    "transfer_share": (0.5, 0.0, 1.0),         # share of other markets that must be profitable untouched
+}
+RULES: dict[str, float] = {k: v[0] for k, v in _RULE_SPEC.items()}
+
+
+def gauntlet_rules(rules: dict | None = None) -> dict:
+    """The pass marks in force: the defaults with any overrides, each kept inside a sane range.
+
+    Loosening a rule does not make a strategy better, it makes the test easier; every gate
+    reports the marks it used so a result can never be read without them.
+    """
+    out = dict(RULES)
+    for k, v in (rules or {}).items():
+        if k not in _RULE_SPEC:
+            raise StrategyError(f"Unknown gauntlet rule '{k}'. Rules: {', '.join(RULES)}.")
+        _, lo, hi = _RULE_SPEC[k]
+        x = float(v)
+        if not math.isfinite(x):
+            raise StrategyError(f"Gauntlet rule '{k}' must be a number.")
+        out[k] = min(max(x, lo), hi)
+    for a, b in (("min_trades_fail", "min_trades_pass"), ("alpha_t_warn", "alpha_t_pass"), ("dsr_warn", "dsr_pass"),
+                 ("plateau_profitable_fail", "plateau_profitable_pass"), ("plateau_keep_fail", "plateau_keep_pass"),
+                 ("perm_p_pass", "perm_p_fail"), ("random_p_pass", "random_p_warn"), ("cost_fail_mult", "cost_warn_mult"),  # noqa: E501
+                 ("wf_fail_below", "wf_pass_from")):
+        out[b] = max(out[a], out[b])                       # keep each pair in order
+    out["wf_blocks"] = int(round(out["wf_blocks"]))
+    out["wf_pass_from"] = min(out["wf_pass_from"], out["wf_blocks"])
+    out["wf_fail_below"] = min(out["wf_fail_below"], out["wf_pass_from"])
+    return out
+
+
+def _custom(R: dict) -> dict:
+    """The rules that differ from the house defaults, for the record."""
+    return {k: R[k] for k in RULES if abs(R[k] - RULES[k]) > 1e-12}
 
 
 class StrategyError(ValueError):
@@ -151,8 +211,13 @@ def simulate(bars: pd.DataFrame, strat: BaseStrategy, cost: CostModel | None = N
     1. ``level`` behaves as a real stop/market order: no trade if the bar never reached it.
     2. The engine enforces ``pos["stop"]`` itself, before asking the strategy to exit.
        Moving ``pos["stop"]`` inside ``exit`` therefore trails from the *next* bar.
-    3. An intrabar entry whose bar also touches the stop is booked as a loss — bar data
-       cannot say which came first, so the pessimistic answer is used.
+    3. When the entry bar also touches the stop, bar data cannot say which came first. An
+       entry at the open is certain: the whole bar came after it, so it is a loss. An entry
+       inside the bar is settled by the usual reading of a bar: one that closed against the
+       trade went to the entry first and the stop afterwards (a loss); one that closed with
+       the trade went to its far end first and reached the entry on the way back (still
+       open). A bar that closed where it opened is booked as a loss. The "unclear" count in
+       the result is the number of trades this reading kept alive.
     4. Equity is marked to market every bar. Exit-booked equity hides the drawdown of
        positions that are still open.
     """
@@ -168,7 +233,7 @@ def simulate(bars: pd.DataFrame, strat: BaseStrategy, cost: CostModel | None = N
     mtm = np.zeros(n)
     realized = 0.0
     in_market = 0
-    unfilled = bad_exit = 0
+    unfilled = bad_exit = unclear = 0
     pos = None
 
     def close(i, px, reason):
@@ -197,7 +262,11 @@ def simulate(bars: pd.DataFrame, strat: BaseStrategy, cost: CostModel | None = N
                         in_market += 1
                         hit = l[i] <= pos["stop"] if d > 0 else h[i] >= pos["stop"]
                         if hit and not _same(pos["level"], c[i]):
-                            close(i, pos["stop"], "stop (entry bar)")
+                            against = c[i] <= o[i] if d > 0 else c[i] >= o[i]
+                            if _same(e, o[i]) or against:
+                                close(i, pos["stop"], "stop (entry bar)")
+                            else:
+                                unclear += 1
         else:
             in_market += 1
             d, stop = pos["d"], pos["stop"]
@@ -218,7 +287,7 @@ def simulate(bars: pd.DataFrame, strat: BaseStrategy, cost: CostModel | None = N
     if pos is not None:
         close(n - 1, c[-1], "end of data")
         mtm[-1] = realized
-    return {"trades": trades, "mtm": mtm, "P": P, "unfilled": unfilled, "bad_exit": bad_exit,
+    return {"trades": trades, "mtm": mtm, "P": P, "unfilled": unfilled, "bad_exit": bad_exit, "unclear": unclear,
             "exposure": in_market / max(n - warmup, 1), "warmup": min(warmup, n)}
 
 
@@ -269,6 +338,7 @@ def summarize(sim: dict, bars: pd.DataFrame) -> dict:
         "max_dd_r": float(mdd), "booked_dd_r": float(booked), "mar": float(ann / mdd) if mdd > 0 else 0.0,
         "avg_bars": float(np.mean([t["xi"] - t["ei"] for t in tr])) if tr else 0.0,
         "exposure": float(sim["exposure"]), "unfilled": int(sim["unfilled"]), "bad_exit": int(sim["bad_exit"]),
+        "entry_bar_unclear": int(sim.get("unclear", 0)),
         "long": _side(r[d > 0]), "short": _side(r[d < 0]),
         "hold_return": float(bh[-1] - 1), "hold_sharpe": sharpe(mkt.to_numpy(), 365.0),
         "hold_dd": float((1 - bh / np.maximum.accumulate(bh)).max()),
@@ -549,37 +619,43 @@ def audit(code: str, bars: pd.DataFrame, params: dict | None = None, cost: CostM
                  f"{len(cuts)} cut points. Nothing changed.", problems=[], checked=checked)
 
 
-def gate_sample(stats: dict) -> dict:
+def gate_sample(stats: dict, rules: dict | None = None) -> dict:
     """Gate 2 — enough independent bets to say anything at all."""
+    R = gauntlet_rules(rules)
+    lo, hi = int(R["min_trades_fail"]), int(R["min_trades_pass"])
     n = stats["n"]
-    st = "fail" if n < 30 else "warn" if n < 100 else "pass"
+    st = "fail" if n < lo else "warn" if n < hi else "pass"
     return _gate("sample", "Sample size", st, f"{n} trades over {stats['years']:.1f} years"
-                 + ("" if n >= 100 else ". Under 100, luck dominates." if n >= 30 else ". Under 30 proves nothing."),
+                 + ("" if n >= hi else f". Under {hi}, luck dominates." if n >= lo else f". Under {lo} proves nothing."),  # noqa: E501
                  n=n)
 
 
 def gate_costs(code: str, bars: pd.DataFrame, params: dict | None = None, cost: CostModel | None = None,
-               warmup: int = WARMUP) -> dict:
+               warmup: int = WARMUP, rules: dict | None = None) -> dict:
     """Gate 3 — costs at 1x, 2x and 3x. A real edge degrades; a fake one collapses."""
+    R = gauntlet_rules(rules)
+    m2, m3 = R["cost_fail_mult"], R["cost_warn_mult"]
     cost = cost or CostModel()
     cls = load_strategy(code)
     rows = []
-    for m in (1.0, 2.0, 3.0):
+    for m in (1.0, m2, m3):
         s = simulate(bars, build(cls, params), cost.scaled(m), warmup)
         r = np.array([t["r"] for t in s["trades"]], float)
         rows.append({"mult": m, "ev": float(r.mean()) if len(r) else 0.0, "pf": _pf(r), "total": float(r.sum())})
     e1, e2, e3 = (x["ev"] for x in rows)
-    if cost.spread_rt < 0.0005:
-        return _gate("costs", "Cost stress", "fail", "Round-trip cost is set below 5 bps. No retail venue charges that "
-                     "once slippage is counted.", rows=rows)
+    if cost.spread_rt < R["min_cost_bps"] / 1e4:
+        return _gate("costs", "Cost stress", "fail", f"Round-trip cost is set below {R['min_cost_bps']:g} bps. "
+                     "No retail venue charges that once slippage is counted.", rows=rows)
     st = "fail" if e1 <= 0 or e2 <= 0 else "warn" if e3 <= 0 else "pass"
-    msg = f"Expectancy {e1:+.3f}R at 1x cost, {e2:+.3f}R at 2x, {e3:+.3f}R at 3x."
+    msg = f"Expectancy {e1:+.3f}R at 1x cost, {e2:+.3f}R at {m2:g}x, {e3:+.3f}R at {m3:g}x."
     return _gate("costs", "Cost stress", st, msg, rows=rows)
 
 
 def gate_consistency(code: str, bars: pd.DataFrame, params: dict | None = None, cost: CostModel | None = None,
-                     warmup: int = WARMUP, k: int = 6) -> dict:
+                     warmup: int = WARMUP, k: int | None = None, rules: dict | None = None) -> dict:
     """Gate 4 — profit spread through time, not carried by one episode or five trades."""
+    R = gauntlet_rules(rules)
+    k = int(k or R["wf_blocks"])
     cls = load_strategy(code)
     sim = simulate(bars, build(cls, params), cost, warmup)
     daily, _ = _daily(sim, bars)
@@ -591,15 +667,16 @@ def gate_consistency(code: str, bars: pd.DataFrame, params: dict | None = None, 
     r = np.sort([t["r"] for t in sim["trades"]])[::-1]
     npos, wo_best = int((v > 0).sum()), float(v.sum() - v.max()) if len(v) else 0.0
     wo5 = float(r[max(1, len(r) // 50):].sum()) if len(r) else 0.0
-    st = "fail" if npos < 4 or wo_best <= 0 else "warn" if npos < 5 or wo5 <= 0 else "pass"
+    st = "fail" if npos < R["wf_fail_below"] or wo_best <= 0 else "warn" if npos < R["wf_pass_from"] or wo5 <= 0 else "pass"  # noqa: E501
     msg = f"{npos} of {len(blocks)} time blocks made money; {wo_best:+.1f}R remains without the best block"
     msg += f", {wo5:+.1f}R without the top 2% of trades."
     return _gate("consistency", "Walk-forward blocks", st, msg, blocks=blocks, without_best=wo_best, without_top=wo5)
 
 
 def gate_beta(code: str, bars: pd.DataFrame, params: dict | None = None, cost: CostModel | None = None,
-              warmup: int = WARMUP) -> dict:
+              warmup: int = WARMUP, rules: dict | None = None) -> dict:
     """Gate 5 — is it alpha, or the market with extra steps? Newey-West t on the intercept."""
+    R = gauntlet_rules(rules)
     cls = load_strategy(code)
     sim = simulate(bars, build(cls, params), cost, warmup)
     y, x = (s.to_numpy(float) for s in _daily(sim, bars))
@@ -610,7 +687,7 @@ def gate_beta(code: str, bars: pd.DataFrame, params: dict | None = None, cost: C
     se = newey_west_se(X, y - X @ b, lags=10)
     t = float(b[0] / se[0]) if se[0] > 0 else 0.0
     corr = float(np.corrcoef(x, y)[0, 1])
-    st = "pass" if t >= 2 else "warn" if t >= 1.3 else "fail"
+    st = "pass" if t >= R["alpha_t_pass"] else "warn" if t >= R["alpha_t_warn"] else "fail"
     return _gate("beta", "Alpha, not beta", st,
                  f"After removing market exposure, alpha is {b[0] * 365:+.1f}R a year (t = {t:.2f}). "
                  f"Correlation with holding the coin: {corr:+.2f}.", alpha=float(b[0] * 365), t=t, corr=corr)
@@ -647,14 +724,16 @@ def sweep_point(code: str, bars: pd.DataFrame, params: dict, cost: CostModel | N
         return {"params": params, "sharpe": 0.0, "ev": 0.0, "total": 0.0, "n": 0, "error": f"{type(e).__name__}: {e}"}
 
 
-def gate_plateau(base_sharpe: float, points: list[dict]) -> dict:
+def gate_plateau(base_sharpe: float, points: list[dict], rules: dict | None = None) -> dict:
     """Gate 6 — neighbours should look like the chosen point. A lone spike is overfitting."""
+    R = gauntlet_rules(rules)
     if not points:
         return _gate("plateau", "Parameter plateau", "warn", "No numeric parameters to sweep.", points=[])
     sh = np.array([p["sharpe"] for p in points], float)
     pos, med = float((sh > 0).mean()), float(np.median(sh))
     keep = med / base_sharpe if base_sharpe > 0 else 0.0
-    st = "fail" if base_sharpe <= 0 or pos < 0.7 or keep < 0.4 else "warn" if pos < 0.9 or keep < 0.65 else "pass"
+    st = ("fail" if base_sharpe <= 0 or pos < R["plateau_profitable_fail"] or keep < R["plateau_keep_fail"]
+          else "warn" if pos < R["plateau_profitable_pass"] or keep < R["plateau_keep_pass"] else "pass")
     return _gate("plateau", "Parameter plateau", st,
                  f"{pos:.0%} of {len(sh)} neighbouring settings stay profitable; their median Sharpe is {med:.2f} "
                  f"against {base_sharpe:.2f} at the chosen point.", points=points, base=base_sharpe, median=med)
@@ -687,11 +766,12 @@ def perm_batch(code: str, bars: pd.DataFrame, seeds: list[int], params: dict | N
     return out
 
 
-def gate_permutation(real: float, null: list[float]) -> dict:
+def gate_permutation(real: float, null: list[float], rules: dict | None = None) -> dict:
     """Gate 7 — how often does a shuffled market do as well? The decisive test."""
+    R = gauntlet_rules(rules)
     a = np.asarray(null, float)
     p = float((a >= real).sum() + 1) / (len(a) + 1)
-    st = "fail" if p >= 0.05 or real <= 0 else "warn" if p >= 0.01 else "pass"
+    st = "fail" if p >= R["perm_p_fail"] or real <= 0 else "warn" if p >= R["perm_p_pass"] else "pass"
     return _gate("permutation", "Permutation test", st,
                  f"p = {p:.3f}. {int((a >= real).sum())} of {len(a)} shuffled markets matched the real {real:+.1f}R "
                  f"(shuffled median {np.median(a):+.1f}R).", p=p, real=real, null=a.round(3).tolist())
@@ -748,7 +828,7 @@ def random_batch(code: str, bars: pd.DataFrame, seeds: list[int], profile: dict,
     return out
 
 
-def gate_random(real_ev: float, null: list[float | None]) -> dict:
+def gate_random(real_ev: float, null: list[float | None], rules: dict | None = None) -> dict:
     """Is the entry doing any work? Compare with twins that enter at random and exit the same way.
 
     This is the control that exposes exits, holding period and market drift dressed up as a signal.
@@ -760,7 +840,8 @@ def gate_random(real_ev: float, null: list[float | None]) -> dict:
                      "Not run. The exit depends on state set at entry, so it has no random twin.")
     p = float((a >= real_ev).sum() + 1) / (len(a) + 1)
     med = float(np.median(a))
-    st = "pass" if p < 0.05 and real_ev > med else "warn" if p < 0.15 else "fail"
+    R = gauntlet_rules(rules)
+    st = "pass" if p < R["random_p_pass"] and real_ev > med else "warn" if p < R["random_p_warn"] else "fail"
     return _gate("random", title, st,
                  f"p = {p:.3f}. The real entries earn {real_ev:+.3f}R a trade; random entries with the same exits earn "
                  f"{med:+.3f}R (median of {len(a)}). " + ("The entry adds timing." if st == "pass" else
@@ -768,34 +849,49 @@ def gate_random(real_ev: float, null: list[float | None]) -> dict:
                  "The entry adds a little, not convincingly."), p=p, real=real_ev, median=med, null=a.round(4).tolist())
 
 
-def gate_deflated(daily_r: list[float], n_trials: int, trial_sharpes: list[float] | None = None) -> dict:
+def gate_deflated(daily_r: list[float], n_trials: int, trial_sharpes: list[float] | None = None,
+                  rules: dict | None = None) -> dict:
     """Gate 8 — deflate the Sharpe by every configuration tried on this market."""
+    R = gauntlet_rules(rules)
     n_trials = max(int(n_trials), 1)
-    ts = np.asarray(trial_sharpes or [], float) / math.sqrt(365.0)
-    sd = float(ts.std(ddof=1)) if len(ts) >= 10 and ts.std() > 0 else None
-    # the spread across near-identical variants can be tiny; never deflate by less than sampling error
-    if sd is not None:
-        sd = max(sd, 1.0 / math.sqrt(max(len(daily_r), 2)))
-    d = deflated_sharpe(np.asarray(daily_r, float), n_trials=n_trials, sr_std=sd)
-    st = "pass" if d >= 0.95 else "warn" if d >= 0.8 else "fail"
+    # The bar is the best Sharpe that n_trials independent tries with NO skill would be expected to
+    # show over this much data, so the spread used is the sampling error of a Sharpe ratio. The
+    # spread across the tries themselves is not used: when an edge is real, good and bad settings
+    # differ for real, and that honest spread would be charged to the strategy as if it were luck.
+    # Treating every try as independent is already the strict reading, since variants overlap.
+    d = deflated_sharpe(np.asarray(daily_r, float), n_trials=n_trials, sr_std=None)
+    st = "pass" if d >= R["dsr_pass"] else "warn" if d >= R["dsr_warn"] else "fail"
     return _gate("deflated", "Deflated Sharpe", st,
                  f"{d:.0%} probability the Sharpe is real after {n_trials} "
                  f"configuration{'s' if n_trials != 1 else ''} tried on this market.", dsr=d, trials=n_trials)
 
 
-def gate_transfer(rows: list[dict]) -> dict:
+def gate_transfer(rows: list[dict], rules: dict | None = None) -> dict:
     """Gate 9 — the same rules, untouched, on other coins."""
+    R = gauntlet_rules(rules)
     rows = [r for r in rows if r.get("n", 0) >= 10]
     if not rows:
         return _gate("transfer", "Transfer to other coins", "skip", "No comparable markets were available.", rows=[])
     good = sum(r["ev"] > 0 for r in rows)
-    st = "pass" if good * 2 > len(rows) else "warn"
+    st = "pass" if good > R["transfer_share"] * len(rows) else "warn"
     return _gate("transfer", "Transfer to other coins", st,
                  f"Profitable without retuning on {good} of {len(rows)} other markets.", rows=rows)
 
 
-def verdict(gates: list[dict]) -> dict:
+def verdict(gates: list[dict], rules: dict | None = None) -> dict:
     """One failure kills. Warnings mean unproven. Nothing is averaged."""
+    out = _verdict(gates)
+    custom = _custom(gauntlet_rules(rules))
+    out["rules"] = "house rules" if not custom else "custom pass marks"
+    out["custom_rules"] = custom
+    easier = [k for k, v in custom.items() if (v < RULES[k]) != (k in ("perm_p_fail", "perm_p_pass", "random_p_pass",
+                                                                         "random_p_warn"))]
+    if easier and out["verdict"] != "killed":
+        out["headline"] += " (with easier pass marks than the house rules)"
+    return out
+
+
+def _verdict(gates: list[dict]) -> dict:
     failed = [g["title"] for g in gates if g["status"] == "fail"]
     warned = [g["title"] for g in gates if g["status"] == "warn"]
     if failed:
@@ -840,3 +936,144 @@ def holdout(code: str, bars: pd.DataFrame, split_ms: float, params: dict | None 
     t = bars.index.as_unit("ns").asi8 // 1_000_000_000
     return _clean({"status": st, "headline": head, "sealed": s, "dev": _side(dev), "band": band,
                    "equity": np.cumsum(r), "times": [int(t[x["xi"]]) for x in out]})
+
+
+# --------------------------------------------------------------------------- #
+# the desk's two habitual questions: where does it earn, and did that change help
+# --------------------------------------------------------------------------- #
+def _terciles(x: np.ndarray, names: tuple[str, str, str]) -> np.ndarray:
+    """Label each value low/mid/high against the values that came BEFORE it (expanding, causal)."""
+    s = pd.Series(x)
+    lo = s.expanding(200).quantile(1 / 3).shift(1).to_numpy()
+    hi = s.expanding(200).quantile(2 / 3).shift(1).to_numpy()
+    out = np.full(len(x), "", dtype=object)
+    ok = np.isfinite(x) & np.isfinite(lo) & np.isfinite(hi)
+    out[ok & (x <= lo)] = names[0]
+    out[ok & (x > lo) & (x < hi)] = names[1]
+    out[ok & (x >= hi)] = names[2]
+    return out
+
+
+def regimes(code: str, bars: pd.DataFrame, params: dict | None = None, cost: CostModel | None = None,
+            warmup: int = WARMUP) -> dict:
+    """Where the strategy earns and where it bleeds, by the state of the market when each trade was opened.
+
+    Every state is measured on bars that had closed before the entry bar: trend quality (Kaufman
+    efficiency ratio over 60 bars), volatility (20-bar range as a share of price), and whether the
+    trade went with or against the 200-bar average. An edge that lives in one bucket is a bet on
+    that bucket coming back.
+    """
+    cls = load_strategy(code)
+    sim = simulate(bars, build(cls, params), cost, warmup)
+    tr = sim["trades"]
+    if len(tr) < 20:
+        return _clean({"trades": len(tr), "note": "Fewer than 20 trades: too few to split by regime."})
+    h, l, c = (bars[k].to_numpy(float) for k in ("high", "low", "close"))
+    cs = pd.Series(c)
+    er = (cs.diff(60).abs() / cs.diff().abs().rolling(60).sum()).shift(1).to_numpy()
+    vol = (pd.Series(h - l).rolling(20).mean() / cs).shift(1).to_numpy()
+    ma = cs.rolling(200).mean().shift(1).to_numpy()
+    prev = cs.shift(1).to_numpy()
+    trend = _terciles(er, ("choppy", "mixed", "trending"))
+    wild = _terciles(vol, ("quiet", "normal", "volatile"))
+    r = np.array([t["r"] for t in tr], float)
+    ei = np.array([t["ei"] for t in tr], int)
+    d = np.array([t["dir"] for t in tr], int)
+    side = np.where(np.isfinite(ma[ei]), np.where(d * (prev[ei] - ma[ei]) > 0, "with the 200-bar trend", "against it"), "")  # noqa: E501
+    held = np.array([t["xi"] - t["ei"] for t in tr], int)
+    q = np.quantile(held, [1 / 3, 2 / 3])
+    length = np.where(held <= q[0], "short holds", np.where(held <= q[1], "medium holds", "long holds"))
+
+    def table(labels):
+        return [{"state": k, **_side(r[labels == k])} for k in dict.fromkeys(labels) if k != "" and (labels == k).sum() > 0]  # noqa: E501
+    out = {
+        "trades": int(len(r)), "expectancy_r": float(r.mean()),
+        "trend_quality_at_entry": table(trend[ei]), "volatility_at_entry": table(wild[ei]),
+        "against_the_big_trend": table(side), "by_holding_time": table(length),
+        "by_exit": [{"state": k, **_side(r[np.array([t["reason"] for t in tr]) == k])} for k in dict.fromkeys(t["reason"] for t in tr)],  # noqa: E501
+        "entry_bar_stop_outs": int(sum(t["reason"] == "stop (entry bar)" for t in tr)),
+    }
+    notes = []
+    for name in ("trend_quality_at_entry", "volatility_at_entry", "against_the_big_trend"):
+        rows = [x for x in out[name] if x["n"] >= 8]
+        if len(rows) >= 2:
+            best, worst = max(rows, key=lambda x: x["ev"]), min(rows, key=lambda x: x["ev"])
+            tot = sum(abs(x["total"]) for x in rows) or 1.0
+            if worst["ev"] < 0 < best["ev"]:
+                notes.append(f"It makes money when the market is '{best['state']}' ({best['ev']:+.2f}R a trade, {best['n']} trades) and "  # noqa: E501
+                             f"loses when it is '{worst['state']}' ({worst['ev']:+.2f}R, {worst['n']} trades).")
+            elif best["total"] > 0 and best["total"] / tot > 0.75:
+                notes.append(f"About {best['total'] / tot:.0%} of the result comes from '{best['state']}' conditions.")
+    if out["entry_bar_stop_outs"] > 0.05 * len(r):
+        notes.append(f"{out['entry_bar_stop_outs']} trades were stopped on the bar they opened: the bar closed against "
+                     "them after reaching the entry. Finer bars would confirm the order of events.")
+    notes.append("A filter built from this table is a new idea with its own test, and usually only rediscovers 'trade less'. "  # noqa: E501
+                 "Check it with a change test before believing it.")
+    out["reading"] = notes
+    return _clean(out)
+
+
+def compare_change(code: str, bars: pd.DataFrame, changes: dict, params: dict | None = None,
+                   cost: CostModel | None = None, warmup: int = WARMUP, draws: int = 3000, seed: int = 11) -> dict:
+    """Did changing these parameters help, or did it only change how much is traded?
+
+    Runs the strategy as it is and with the change, then asks the question a research desk asks
+    before keeping any improvement:
+
+    - the change takes FEWER trades (a filter): it is compared with dropping the same number of
+      trades at random. A filter that cannot beat random removal is only trading less.
+    - otherwise: the two daily profit streams are compared directly, with a bootstrap of
+      their difference in weekly blocks, so "better" has an error bar.
+    """
+    cls = load_strategy(code)
+    base_p = dict(params or {})
+    var_p = {**base_p, **changes}
+    a = simulate(bars, build(cls, base_p), cost, warmup)
+    b = simulate(bars, build(cls, var_p), cost, warmup)
+    sa, sb = summarize(a, bars), summarize(b, bars)
+    ra = np.array([t["r"] for t in a["trades"]], float)
+    rb = np.array([t["r"] for t in b["trades"]], float)
+    brief = lambda s: {"trades": s["n"], "expectancy_r": s["ev_r"], "total_r": s["total_r"], "win_rate": s["win_rate"],  # noqa: E731
+                       "sharpe": s["sharpe"], "max_drawdown_r": s["max_dd_r"], "r_per_year": s["ann_r"]}
+    out = {"change": changes, "as_it_is": brief(sa), "with_the_change": brief(sb)}
+    rng = np.random.default_rng(seed)
+    if len(ra) < 20 or len(rb) < 10:
+        out["verdict"] = "too few trades to judge"
+        out["reading"] = "One of the two versions has too few trades for any comparison to mean something."
+        return _clean(out)
+    if len(rb) < 0.92 * len(ra):
+        k = len(rb)
+        ev = np.array([rng.choice(ra, k, replace=False).mean() for _ in range(draws)])
+        p_ev = float((ev >= rb.mean()).mean())
+        p_tot = float((ev * k >= rb.sum()).mean())
+        out["control"] = {"kind": "random removal of the same number of trades", "trades_removed": int(len(ra) - k),
+                          "random_expectancy_r": float(ev.mean()), "p_expectancy": p_ev,
+                          "random_total_r": float(ev.mean() * k), "p_total": p_tot}
+        if p_ev < 0.05 and rb.sum() >= 0.9 * ra.sum():
+            v, why = "helps", "The trades it removes are worse than a random selection, and little profit is given up."
+        elif p_ev < 0.05:
+            v, why = "better trades, less profit", ("It removes worse-than-average trades, but total profit falls: it is a way to "  # noqa: E501
+                                                    "trade less with a higher average, not a way to make more.")
+        else:
+            v, why = "no better than trading less", ("Dropping the same number of trades at random does as well "
+                                                     f"({p_ev:.0%} of random removals match or beat it). The filter adds no information.")  # noqa: E501
+    else:
+        da, _ = _daily(a, bars)
+        db, _ = _daily(b, bars)
+        diff = (db - da).to_numpy()
+        n, blk = len(diff), 7
+        starts = rng.integers(0, max(n - blk, 1), size=(draws, max(n // blk, 1)))
+        means = np.array([np.concatenate([diff[s:s + blk] for s in row]).mean() for row in starts]) * 365.0
+        lo, hi = np.quantile(means, [0.05, 0.95])
+        out["control"] = {"kind": "bootstrap of the daily difference in weekly blocks", "difference_r_per_year": float(diff.mean() * 365.0),  # noqa: E501
+                          "range_5_to_95": [float(lo), float(hi)], "p_no_better": float((means <= 0).mean())}
+        if lo > 0:
+            v, why = "helps", "The improvement stays positive across resampled histories."
+        elif hi < 0:
+            v, why = "hurts", "The change is worse across resampled histories."
+        else:
+            v, why = "no clear difference", "The difference is inside the noise: resampled histories put it on both sides of zero."  # noqa: E501
+    out["verdict"] = v
+    out["reading"] = (why + " Either way this counts as one more configuration tried, and a change chosen after looking at "  # noqa: E501
+                      "results still needs the gauntlet.")
+    return _clean(out)
