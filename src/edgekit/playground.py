@@ -428,13 +428,27 @@ def backtest(code: str, bars: pd.DataFrame, params: dict | None = None, cost: Co
     daily, _ = _daily(sim, bars)
     return _clean({
         "name": cls.__name__, "params": {**strategy_params(cls), **(params or {})}, "stats": s,
-        "years": _by_year(sim["trades"], bars), "notes": _notes(s),
+        "years": _by_year(sim["trades"], bars), "notes": _notes(s) + _fill_notes(s, sim["trades"]),
         "trades": [{**x, "et": int(t[x["ei"]]), "xt": int(t[x["xi"]])} for x in sim["trades"]],
         "equity": {"t": (daily.index.as_unit("ns").asi8 // 1_000_000_000).tolist(),
                    "r": daily.cumsum().round(4).tolist()},
         "overlays": {k: [None if not math.isfinite(x) else float(f"{x:.7g}") for x in v.tolist()]
                      for k, v in _overlays(sim["P"], bars).items()},
     })
+
+
+def _fill_notes(s: dict, trades: list[dict]) -> list[str]:
+    """Say so when the result leans on how the entry bar was read."""
+    n = max(s["n"], 1)
+    out = []
+    kept, stopped = s.get("entry_bar_unclear", 0), sum(t["reason"] == "stop (entry bar)" for t in trades)
+    if kept >= 5 and kept > 0.1 * n:
+        out.append(f"{kept} of {n} trades opened on a bar that also touched their stop and were kept, because the bar "
+                   "closed in their favour. Bars cannot prove the order of events: check on a smaller timeframe.")
+    if stopped >= 5 and stopped > 0.15 * n:
+        out.append(f"{stopped} of {n} trades were stopped on the bar they opened. The stop may be inside the noise "
+                   "of one bar: try a wider stop or a smaller timeframe.")
+    return out
 
 
 def anatomy(bars: pd.DataFrame, cost: CostModel | None = None) -> dict:
