@@ -44,7 +44,9 @@ well-understood reasons: the strategy saw the future, the best result was picked
 left out, or the profit was simply the market going up. This paper describes the \emph{gauntlet} used by edgekit, an
 open-source toolkit and browser playground for strategy research. The gauntlet is one audit followed by nine tests.
 Each one asks a single plain question, and a strategy must survive all of them. We explain what each test does and
-why it works, and then check the gauntlet against itself: on 300 simulated markets where the truth is known, it killed
+why it works, with a measurement for each. We set out what the published record says about untested strategies: a
+median 73\% fall in Sharpe ratio from backtest to live trading across 215 commercial strategies, and 97\% of persistent
+day traders losing money. We then check the gauntlet against itself: on 300 simulated markets where the truth is known, it killed
 every one of the 60 strategies that had been tuned on pure noise, and passed 95\% of the strategies that had a strong
 real edge. It is deliberately strict, and we say plainly what that strictness costs. Everything here can be
 reproduced with the public code.
@@ -76,7 +78,7 @@ tried~\cite{harvey2016}. Out of sample, even peer-reviewed strategies lose a lar
 returns~\cite{mclean2016}. Retail traders face the same problem with fewer defences: a chart platform will happily
 show a beautiful equity curve and say nothing about how it was obtained.
 
-\section{Four ways a backtest lies}
+\section{Four ways a backtest lies}\label{sec:four}
 
 Almost every false backtest fails in one of four ways.
 
@@ -111,6 +113,42 @@ needs sixteen. Three good months prove nothing.
 \caption{How much history is needed before a Sharpe ratio stands out from luck (two standard errors).}
 \label{fig:years}
 \end{figure}
+
+\section{Why test at all: what the record shows}\label{sec:why}
+
+The case for testing does not rest on simulations. It rests on what happened to strategies that were trusted
+without it. Table~\ref{tab:record} collects the largest studies we know of. They cover professional research,
+commercial products, crowd-sourced algorithms and ordinary traders, and they agree.
+
+\begin{table}[h]
+\small
+\renewcommand{\arraystretch}{1.3}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{3.5cm}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Who was studied} & \textbf{Sample} & \textbf{What happened after the backtest} \\
+\midrule
+Published academic strategies~\cite{mclean2016} & 97 stock-return predictors & Returns were 26\% lower on data after the original sample, and 58\% lower after publication. \\
+Published anomalies, re-tested~\cite{hou2020} & 452 anomalies & 65\% failed an ordinary significance test ($t<1.96$) on replication, and 82\% failed a stricter one that allows for multiple tries. \\
+Published factors~\cite{harvey2016} & 316 factors & Given how many were tried, a new factor should need $t>3.0$, not 2.0. Most claimed findings are likely false. \\
+Bank-sold systematic strategies~\cite{suhonen2017} & 215 strategies & The median Sharpe ratio fell by 73\% between the backtest and live trading. \\
+Crowd-sourced algorithms~\cite{wiecki2016} & 888 algorithms with at least six months of live results & The backtest Sharpe ratio explained under 2.5\% of live performance. More backtesting by the author went with a larger gap. \\
+Households at a discount broker~\cite{barber2000} & 66{,}465 households, 1991--96 & The most active traders earned 11.4\% a year while the market returned 17.9\%. \\
+Day traders, Taiwan~\cite{barber2014} & every day trader, 1992--2006 & Fewer than 1\% were reliably profitable after fees. \\
+Day traders, Brazil~\cite{chague2020} & everyone who began day trading futures, 2013--15 & Of those who persisted for more than 300 days, 97\% lost money. \\
+\bottomrule
+\end{tabularx}
+\caption{What happens to strategies and traders after the backtest. Figures are as reported by each study.}
+\label{tab:record}
+\end{table}
+
+Three things stand out. First, the damage is large: a typical shortfall is not a few per cent but half to
+three-quarters of the promised result. Second, professionals are not exempt. Peer review, bank research desks and
+quantitative hedge-fund platforms all produced backtests that did not hold. Third, the backtest number itself
+carries almost no information. On the 888 live algorithms, knowing the backtest Sharpe ratio told an investor next to
+nothing about which ones would work~\cite{wiecki2016}.
+
+So the question is not whether to test, but which tests would have caught these failures. Each of the causes in
+Section~\ref{sec:four} leaves a fingerprint, and each test in the next section looks for one.
 
 \section{The gauntlet}\label{sec:gauntlet}
 
@@ -176,51 +214,179 @@ A & Does it see the future? & Every indicator is rebuilt with later bars removed
 \label{tab:gates}
 \end{table}
 
-\section{Why each test works}
+\section{Why each test works, with evidence}
 
-\textbf{The audit} works because of a simple fact: a value computed at 10:00 cannot depend on what happened at 11:00.
-So the tool deletes the future and recomputes. If any past value moves, the strategy was reading ahead.
+For every test we give the reasoning and then a measurement. The measurements come from simulated markets, where the
+right answer is known. Unless stated otherwise, a market is 8{,}000 four-hour bars (about 3.7 years) of pure noise,
+and costs are the defaults.
 
-\textbf{Tests 1 to 3} are cheap and remove the easy failures. A few dozen trades cannot separate skill from luck.
-Real costs are always somewhat worse than assumed, so a strategy that dies when costs double was never robust. And a
-result that depends on one lucky period, or on three enormous trades, is an anecdote.
+\subsection*{The audit: does it see the future?}
 
-\textbf{Test 4} removes the market. If the strategy's daily profit is explained by the asset's own daily move, the
-trader could have bought and held. Only what is left after that counts.
+A value computed at 10:00 cannot depend on what happened at 11:00. So the tool deletes the future and recomputes. If
+any past value moves, the strategy was reading ahead.
 
-\textbf{Test 5} looks for a plateau. A real effect does not care whether a moving average uses 19, 20 or 21 bars. A
-tall, narrow peak surrounded by poor results is the signature of fitting to noise.
+\textbf{Evidence.} We wrote the same simple rule eight ways: three honest, and five with a different kind of leak
+each. Every version was run on twenty noise markets (Table~\ref{tab:leaks}). The audit flagged all 100 leaking runs
+and none of the 60 honest ones. The leaks are worth it to a careless author: reading the next close lifts the median
+Sharpe ratio from about $-0.9$ to $2.2$, and using a bar's own close to decide a trade at its open lifts it to $5.2$.
+Two of the leaks did not even help the result, and were caught all the same.
 
-\textbf{Test 6} asks for the same thing in another place. A rule that captures real behaviour usually shows up, at
-least faintly, in related markets. One that works on a single symbol and nowhere else deserves suspicion.
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}llcc@{}}
+\toprule
+ & \textbf{How the signal is built} & \textbf{Median Sharpe} & \textbf{Flagged} \\
+\midrule
+honest & up bar, acted on at the next bar & $-0.9$ & 0 of 20 \\
+honest & above its 20-bar average, one bar late & $-0.7$ & 0 of 20 \\
+honest & new 10-bar high, one bar late & $-0.7$ & 0 of 20 \\
+\midrule
+leak & reads the next bar's close & $2.2$ & 20 of 20 \\
+leak & uses a bar's own close at its open & $5.2$ & 20 of 20 \\
+leak & price below the high of the \emph{next} ten bars & $2.5$ & 20 of 20 \\
+leak & moving average centred on the bar & $0.2$ & 20 of 20 \\
+leak & scaled by the mean of the whole sample & $-0.5$ & 20 of 20 \\
+\bottomrule
+\end{tabular}
+\caption{One rule, eight ways, on twenty noise markets each. Nothing real can be found in these markets, so every
+positive Sharpe ratio is the leak.}
+\label{tab:leaks}
+\end{table}
 
-\textbf{Test 7}, the random-entry control, is the one most traders have never run. Many strategies make money because
-of how they exit: a wide target in a rising market will profit almost whatever the entry is. So we build
-\enquote{twins} that keep the exits, the stop sizes, the long/short mix and the trade frequency, and enter at random.
-If the real entries do no better than the twins, the entry signal is decoration.
+\subsection*{Test 1: are there enough trades?}
 
-\textbf{Test 8}, the permutation test, asks whether the pattern the strategy trades is really in the data. The
-market's bar-to-bar moves are shuffled, which keeps their sizes and overall drift but destroys their order. A
+A few dozen trades cannot separate skill from luck. Take a record with no edge at all: 40\% winners of $+1.5R$ and
+60\% losers of $-1R$, which averages exactly zero. Table~\ref{tab:small} shows how often such a record still looks
+good. With 30 trades, more than one in four shows a profit factor above 1.3, which many traders would call a
+working system. With 100 trades it is one in eleven. With 500 it is one in a thousand. Figure~\ref{fig:small} shows
+the same thing as a band: the average profit per trade of a worthless system can sit anywhere from $-0.33R$ to
+$+0.33R$ after 30 trades.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Trades in the record & 20 & 30 & 50 & 100 & 200 & 500 \\
+\midrule
+Shows a profit factor above 1.3 & 25\% & 29\% & 16\% & 9\% & 4\% & 0.1\% \\
+Shows more than $+0.2R$ a trade & 25\% & 17\% & 10\% & 4\% & 1\% & 0.0\% \\
+\bottomrule
+\end{tabular}
+\caption{How often a system with no edge looks good by luck. 40{,}000 simulated records per column.}
+\label{tab:small}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.66\linewidth]{smallsample.pdf}
+\caption{The average profit per trade of a system whose true average is zero. Nine records in ten fall inside the
+band. The test fails a strategy under 30 trades and passes it at 100.}
+\label{fig:small}
+\end{figure}
+
+\subsection*{Test 2: does it survive costs?}
+
+Real costs are always somewhat worse than assumed, so a strategy that dies when costs double was never robust.
+
+\textbf{Evidence.} We priced 1{,}200 random settings of a channel breakout on sixty noise markets three ways. With
+free trading, 37\% showed a profit. At the default costs, 21\% did. At double costs, 8\% did. Put differently, 45\% of
+the strategies that looked profitable before costs were losers after them, and the cost that did it was small: a
+median of $0.05R$ per trade, on about 59 trades a year. The tuned winners of Section~\ref{sec:proof} tell the same
+story. On noise, the median winner earns $-0.02R$ a trade at normal costs and $-0.12R$ at triple. With a strong real
+edge it earns $+0.77R$ and still $+0.64R$ at triple.
+
+\subsection*{Test 3: is the profit spread through time?}
+
+A result that depends on one lucky period, or on three enormous trades, is an anecdote.
+
+\textbf{Evidence.} The tuned winner on noise made money in a median of 3 of 6 time blocks, which is a coin flip, and
+only 15\% of them were still positive after removing their best 2\% of trades. With a strong real edge the median
+was 6 of 6 blocks, and every one stayed positive without its best trades.
+
+\subsection*{Test 4: is it more than the market?}
+
+If the strategy's daily profit is explained by the asset's own daily move, the trader could have bought and held.
+Only what is left after that counts.
+
+\textbf{Evidence.} We built sixty markets that drift upward and have nothing to time: holding them has a median
+Sharpe ratio of 0.95. On each we ran a long-only breakout at its textbook setting. Its daily profit moved with the
+market (median correlation 0.55), and after costs and stops 35\% of the runs still ended in profit. Test 4 failed
+all sixty. The two tests below, which ask a related question from another side, failed 92\% (shuffled markets) and
+67\% (random entries). No run was passed by all three.
+
+\subsection*{Test 5: are the settings stable?}
+
+A real effect does not care whether a moving average uses 19, 20 or 21 bars. A tall, narrow peak surrounded by poor
+results is the signature of fitting to noise.
+
+\textbf{Evidence.} For the median tuned winner on noise, none of the neighbouring settings was profitable. For the
+median winner with a strong real edge, all of them were.
+
+\subsection*{Test 6: does it work elsewhere?}
+
+A rule that captures real behaviour usually shows up, at least faintly, in related markets. One that works on a
+single symbol and nowhere else deserves suspicion.
+
+\subsection*{Test 7: does it beat random entries?}
+
+This is the test most traders have never run. Many strategies make money because of how they exit: a wide target in
+a rising market will profit almost whatever the entry is. So we build \enquote{twins} that keep the exits, the stop
+sizes, the long/short mix and the trade frequency, and enter at random. If the real entries do no better than the
+twins, the entry signal is decoration.
+
+\textbf{Evidence.} On noise, the tuned winner beat its random twins by a median of $0.02R$ a trade, and its median
+$p$-value was 0.33: an ordinary result among the twins. With a strong real edge it beat them by $0.52R$ a trade, and
+the median $p$-value was 0.016, the smallest that sixty twins can give.
+
+\subsection*{Test 8: does it beat shuffled markets?}
+
+The market's bar-to-bar moves are shuffled, which keeps their sizes and overall drift but destroys their order. A
 strategy that reads real structure should do far better on the true market than on the shuffled ones. The share of
 shuffled markets that match the real result is the $p$-value. Nothing about this needs a bell curve or any other
 assumption~\cite{masters2018}.
 
-\textbf{Test 9} charges for the search. If $N$ settings with no skill are tried, the best of them will show a Sharpe
-ratio of roughly
+\textbf{Evidence.} On noise the median $p$-value was 0.27, and 20\% of tuned winners still came in under 0.05. That
+is four times the 5\% a single untuned strategy would give, and it is the price of picking the best of twenty. With a
+strong real edge every winner came in under 0.05, with a median of 0.005, the smallest that 200 shuffles can give.
+
+\subsection*{Test 9: does it survive the number of tries?}
+
+If $N$ settings with no skill are tried, the best of them will show a Sharpe ratio of roughly
 \[
   \text{expected best} \;\approx\; \sigma \sqrt{2 \ln N},
 \]
-where $\sigma$ is the ordinary uncertainty of a Sharpe ratio over that much data. With twenty tries, that can reach about
-two and a half standard errors \emph{from nothing}. The deflated Sharpe ratio~\cite{bailey2014dsr} subtracts this bar
-from the observed Sharpe and reports the probability that what remains is above zero. The playground counts tries
-automatically: every distinct configuration run on a market is added to a ledger that cannot be edited.
+where $\sigma$ is the ordinary uncertainty of a Sharpe ratio over that much data. With twenty tries, that can reach
+about two and a half standard errors \emph{from nothing}. The deflated Sharpe ratio~\cite{bailey2014dsr} subtracts
+this bar from the observed Sharpe and reports the probability that what remains is above zero. The playground counts
+tries automatically: every distinct configuration run on a market is added to a ledger that cannot be edited.
 
-\textbf{The sealed year.} The most recent year of data is hidden from the first moment and is the same for every
-market, so switching symbols cannot leak it. It can be opened once per strategy. This is the closest a backtest can
-come to a real out-of-sample result, and it is the same idea as registering a study before running
-it~\cite{nosek2018}.
+\textbf{Evidence.} Table~\ref{tab:bestof} counts how often the best of $N$ settings looks good on a market with
+nothing in it. One try shows a Sharpe ratio above 1 in 7\% of cases. Twenty tries do it in 26\%. After the charge
+for the search, the median probability that a tuned noise winner's Sharpe ratio is real was 1\%, and none reached the
+95\% pass mark. With a strong real edge, every winner did.
 
-\section{Does the gauntlet itself work?}
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Settings tried & 1 & 5 & 20 & 100 \\
+\midrule
+Best one shows a Sharpe ratio above 0.5 & 18\% & 33\% & 40\% & 53\% \\
+Best one shows a Sharpe ratio above 1.0 & 7\% & 18\% & 26\% & 30\% \\
+Median Sharpe ratio of the best one & $-0.40$ & $0.05$ & $0.29$ & $0.55$ \\
+\bottomrule
+\end{tabular}
+\caption{The best of $N$ settings on pure noise, over 1.8 years with costs set to zero. Forty markets, resampled.}
+\label{tab:bestof}
+\end{table}
+
+\subsection*{The sealed year}
+
+The most recent year of data is hidden from the first moment and is the same for every market, so switching symbols
+cannot leak it. It can be opened once per strategy. This is the closest a backtest can come to a real out-of-sample
+result, and it is the same idea as registering a study before running it~\cite{nosek2018}.
+
+\section{Does the gauntlet itself work?}\label{sec:proof}
 
 A test should be tested. The only way to do that is to use markets where the truth is known, so we built them.
 
@@ -281,6 +447,43 @@ trade-count test never fire here because the simulated strategies are honest and
 \label{fig:gates}
 \end{figure}
 
+\textbf{Why nine tests and not one?} Figure~\ref{fig:alone} takes each test on its own and asks how many noise
+strategies it would let through. A trader who looks only at whether the backtest made money lets through 37\%. No
+single test is safe either: the random-entry test alone lets through 40\%, the settings test 30\%, the cost test
+25\%. Only the charge for the number of tries stops every one, and it can only do so because the tool counted the
+tries. Used together, the nine let through none of the sixty, while every strategy with a strong real edge got past
+each test (57 of 60 with a clean pass, three with a warning). Table~\ref{tab:anatomy} gives the numbers behind those
+verdicts: on every measure, the tuned noise winner and the real edge are far apart.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.80\linewidth]{alone.pdf}
+\caption{Each test used alone. Red: share of the sixty noise strategies it does not fail. Green: the same for sixty
+strategies with a strong real edge.}
+\label{fig:alone}
+\end{figure}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}llcc@{}}
+\toprule
+\textbf{Test} & \textbf{What was measured (median)} & \textbf{No edge} & \textbf{Strong edge} \\
+\midrule
+ & Backtest Sharpe ratio of the chosen setting & $-0.15$ & $3.30$ \\
+2 & Profit per trade at 1$\times$, 2$\times$, 3$\times$ costs ($R$) & $-0.02,\,-0.07,\,-0.12$ & $0.77,\,0.70,\,0.64$ \\
+3 & Time blocks that made money, of 6 & 3 & 6 \\
+3 & Still positive without the top 2\% of trades & 15\% & 100\% \\
+4 & $t$-statistic of the return left after the market & $-0.4$ & $5.2$ \\
+5 & Neighbouring settings that are profitable & 0\% & 100\% \\
+7 & $p$-value against random entries & 0.33 & 0.016 \\
+8 & $p$-value against shuffled markets & 0.27 & 0.005 \\
+9 & Probability the Sharpe ratio is real & 1\% & 100\% \\
+\bottomrule
+\end{tabular}
+\caption{The numbers behind the verdicts. Sixty tuned winners per column, each the best of twenty settings.}
+\label{tab:anatomy}
+\end{table}
+
 \textbf{Which test does the work?} Figure~\ref{fig:gates} shows that no single test is enough and none is wasted. On
 noise, seven different tests each reject 60\% to 100\% of strategies. If test 9 is removed, 8\% of the noise strategies
 are no longer killed, and they are exactly the ones a lucky search produces. As the edge becomes real, the cheap
@@ -339,13 +542,14 @@ challenge with drawdown limits, run Monte Carlo on the trade list, and export a 
 
 \section{Reproducing this paper}
 
-The simulations and figures are in the \texttt{paper/} folder of the library's repository. They take about seven
+The simulations and figures are in the \texttt{paper/} folder of the library's repository. They take about ten
 minutes on a laptop.
 
 \begin{quote}\small\ttfamily
 git clone https://github.com/Atul-Ranjan12/edgekit \&\& cd edgekit\\
 pip install -e . matplotlib\\
-python paper/experiments.py \&\& python paper/figures.py
+python paper/experiments.py \&\& python paper/figures.py\\
+python paper/experiments2.py \&\& python paper/figures2.py
 \end{quote}
 
 \vspace{0.3em}
@@ -376,6 +580,18 @@ Algorithms in C++}. 2020.
 Statistical Inference to Trading Signals}. Wiley, 2006.
 \bibitem{nosek2018} B.~A. Nosek, C.~R. Ebersole, A.~C. DeHaven and D.~T. Mellor. The preregistration revolution.
 \emph{Proceedings of the National Academy of Sciences}, 115(11):2600--2606, 2018.
+\bibitem{hou2020} K.~Hou, C.~Xue and L.~Zhang. Replicating anomalies. \emph{Review of Financial Studies},
+33(5):2019--2133, 2020.
+\bibitem{suhonen2017} A.~Suhonen, M.~Lennkh and F.~Perez. Quantifying backtest overfitting in alternative beta
+strategies. \emph{Journal of Portfolio Management}, 43(2):90--104, 2017.
+\bibitem{wiecki2016} T.~Wiecki, A.~Campbell, J.~Lent and J.~Stauth. All that glitters is not gold: comparing backtest
+and out-of-sample performance on a large cohort of trading algorithms. \emph{Journal of Investing}, 25(3):69--80, 2016.
+\bibitem{barber2000} B.~M. Barber and T.~Odean. Trading is hazardous to your wealth: the common stock investment
+performance of individual investors. \emph{Journal of Finance}, 55(2):773--806, 2000.
+\bibitem{barber2014} B.~M. Barber, Y.-T. Lee, Y.-J. Liu and T.~Odean. The cross-section of speculator skill: evidence
+from day trading. \emph{Journal of Financial Markets}, 18:1--24, 2014.
+\bibitem{chague2020} F.~Chague, R.~De-Losso and B.~Giovannetti. Day trading for a living? Working paper, University
+of S\~ao Paulo, 2020.
 \end{thebibliography}
 
 \end{document}
