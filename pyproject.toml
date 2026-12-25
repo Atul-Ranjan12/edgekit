@@ -8,8 +8,14 @@ version = "0.2.0"
 description = "A systematic-trading research toolkit: load, backtest, and prove-or-kill an edge, then ship it to a live bot."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Proprietary" }
+license = { text = "MIT" }
 authors = [{ name = "Atul Ranjan" }]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
 keywords = ["quant", "backtesting", "trading", "validation", "permutation-test"]
 
 # Core stays lean: numpy + pandas only. Everything heavy is an optional extra.
@@ -26,7 +32,10 @@ dev = ["pytest>=7.4", "pytest-cov>=4.1", "ruff>=0.4"]
 all = ["edgekit[io,viz,ml,dev]"]
 
 [project.urls]
-Homepage = "https://github.com/Atul-Ranjan12/edgekit"
+Homepage = "https://www.edgekit.pro"
+Repository = "https://github.com/Atul-Ranjan12/edgekit"
+Playground = "https://www.edgekit.pro/playground"
+Issues = "https://github.com/Atul-Ranjan12/edgekit/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

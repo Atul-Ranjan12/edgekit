@@ -10,17 +10,48 @@ edgekit is the reusable core extracted from a large quant-research repo. It repl
 indicator (`hawkes`) that was pasted 52 times, the trade-stats builder pasted ~47
 times, the permutation test ~60 times — each now lives in exactly one place, with tests.
 
+Free and open source under the [MIT licence](LICENSE). Docs and a browser playground: https://www.edgekit.pro
+
 ## Install
 
+Straight from GitHub, no clone needed (Python 3.10 or newer):
+
 ```bash
-pip install -e ".[all]"     # everything (viz + ml + io + dev)
-pip install -e .            # lean core: numpy + pandas only
-pip install -e ".[viz]"     # + matplotlib (charts/reports)
-pip install -e ".[ml]"      # + scikit-learn / xgboost / lightgbm
+pip install "git+https://github.com/Atul-Ranjan12/edgekit.git"            # lean core: numpy + pandas only
+pip install "edgekit[all] @ git+https://github.com/Atul-Ranjan12/edgekit.git"   # + charts, ML, parquet, dev tools
 ```
+
+Or clone it to read, change and test the code:
+
+```bash
+git clone https://github.com/Atul-Ranjan12/edgekit.git
+cd edgekit
+python -m venv .venv && source .venv/bin/activate    # Windows: .venv\Scripts\activate
+pip install -e ".[all]"     # everything (viz + ml + io + dev)
+pytest                      # the whole test suite
+```
+
+Smaller installs from a clone: `pip install -e .` (core), `pip install -e ".[viz]"` (+ matplotlib),
+`pip install -e ".[ml]"` (+ scikit-learn / xgboost / lightgbm).
 
 `import edgekit` always works on numpy+pandas alone; heavy deps load lazily only when
 you call the code that needs them.
+
+## Run the playground on your own machine
+
+The playground at https://www.edgekit.pro/playground is a separate open-source project,
+[edgekit-docs](https://github.com/Atul-Ranjan12/edgekit-docs). It has no server: the library runs in your
+browser, and your data, code and API key stay on your machine. To run it locally (Node 20 or newer):
+
+```bash
+git clone https://github.com/Atul-Ranjan12/edgekit-docs.git
+cd edgekit-docs
+npm install
+npm run dev                 # open http://localhost:3000/playground
+```
+
+It ships with a copy of this library. To try your own changes to edgekit in it, clone both repositories side
+by side and run `python3 scripts/sync_playground.py` in edgekit-docs.
 
 ## The full pipeline
 
@@ -116,3 +147,12 @@ pytest            # causality, statistical validity, and round-trip tests
 The load-bearing ones: **causality property tests** (perturb future bars, assert the past
 doesn't move), **no-edge-gives-non-significant-p** (the gauntlet refuses to bless noise),
 and **tree-export round-trip** (cloud-safe cBot inference matches sklearn within 1e-6).
+
+## Contributing
+
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Licence
+
+[MIT](LICENSE). Use it, change it, ship it, including commercially. edgekit is research software, provided
+without warranty. Nothing in it is investment advice, and a backtest is not a promise of future results.
