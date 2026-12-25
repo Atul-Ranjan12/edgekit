@@ -844,3 +844,146 @@ def corr_heatmap(corr, theme: str = "dark", title: str = "Correlation"):
     ax.grid(True, which="minor", color=th["bg"], linewidth=1.2)
     ax.tick_params(which="minor", length=0)
     return fig
+
+
+# ---- order flow and the order book ---------------------------------------------
+def cvd_panel(bars, theme: str = "dark", title: str = "Price, delta and CVD", last: int | None = 300):
+    """Three stacked panels -> Figure: candles, per-bar delta, cumulative volume delta.
+
+    ``bars`` needs OHLC plus ``delta`` (or ``buy_volume`` and ``volume``). Green delta bars are net
+    aggressive buying, red net selling. ``last`` keeps the newest bars so candles stay readable.
+    """
+    from .orderflow import delta as _delta
+    plt = _plt()
+    th = THEMES[theme]
+    seg = bars.iloc[-last:] if last else bars
+    d = _delta(seg)
+    x = np.arange(len(seg))
+    fig, (a0, a1, a2) = plt.subplots(3, 1, figsize=(11, 6.6), sharex=True,
+                                     gridspec_kw={"height_ratios": [2.6, 1, 1.2]})
+    draw_candles(a0, seg.reset_index(drop=True), up=th["green"], down=th["red"])
+    a0.set_title(title)
+    a1.bar(x, d, width=0.8, color=np.where(d >= 0, th["green"], th["red"]), lw=0)
+    a1.axhline(0, color=th["border"], lw=0.8)
+    a1.set_title("Delta (buy minus sell aggressor volume)")
+    c = np.cumsum(d)
+    a2.plot(x, c, color=_palette(th)[0], lw=1.5)
+    _gradient_fill(a2, x, c, _palette(th)[0], alpha=.22)
+    a2.set_title("Cumulative volume delta")
+    step = max(1, len(seg) // 8)
+    a2.set_xticks(x[::step])
+    a2.set_xticklabels([pd.Timestamp(t).strftime("%m-%d %H:%M") for t in seg.index[::step]], fontsize=7)
+    for a in (a0, a1, a2):
+        a.margins(x=0.005)
+    _style(fig, (a0, a1, a2), th)
+    return fig
+
+
+def footprint_chart(fp, theme: str = "dark", title: str = "Footprint", max_bars: int = 12, ratio: float = 3.0):
+    """Footprint -> Figure: at every price of each bar, sell-aggressor volume on the left, buy-aggressor on the right.
+
+    ``fp`` comes from :func:`edgekit.orderflow.footprint`. Cell shading is the cell's delta; diagonal
+    imbalances
+    (``ratio``) are printed bold. Only the last ``max_bars`` bars are drawn.
+    """
+    from .orderflow import footprint_imbalance
+    plt = _plt()
+    th = THEMES[theme]
+    fi = footprint_imbalance(fp, ratio)
+    bars_ = list(dict.fromkeys(fi.index.get_level_values(0)))[-max_bars:]
+    fi = fi.loc[fi.index.get_level_values(0).isin(bars_)]
+    prices = np.sort(fi.index.get_level_values(1).unique())
+    tick = float(np.min(np.diff(prices))) if len(prices) > 1 else 1.0
+    fig, ax = plt.subplots(figsize=(1.6 + 1.25 * len(bars_), min(11.0, 1.4 + 0.2 * len(prices))))
+    top = float(np.abs(fi["delta"]).quantile(0.97)) or 1.0
+    for bi, b in enumerate(bars_):
+        cell = fi.xs(b, level=0)
+        for p, r in cell.iterrows():
+            a = min(1.0, abs(r["delta"]) / top) * 0.55
+            ax.add_patch(plt.Rectangle((bi - 0.46, p - tick / 2), 0.92, tick, lw=0,
+                                       color=th["green"] if r["delta"] >= 0 else th["red"], alpha=a))
+            w = "bold" if r["imbalance"] != 0 else "normal"
+            ax.text(bi - 0.04, p, f"{r['bid_volume']:.3g}", ha="right", va="center", fontsize=6.5,
+                    color=th["red"] if r["imbalance"] < 0 else th["text"],
+                    fontweight=w if r["imbalance"] < 0 else "normal")
+            ax.text(bi + 0.04, p, f"{r['ask_volume']:.3g}", ha="left", va="center", fontsize=6.5,
+                    color=th["green"] if r["imbalance"] > 0 else th["text"],
+                    fontweight=w if r["imbalance"] > 0 else "normal")
+        poc = cell["total"].idxmax()
+        ax.add_patch(plt.Rectangle((bi - 0.46, poc - tick / 2), 0.92, tick, fill=False, lw=0.9, edgecolor=th["gold"]))
+        ax.text(bi, prices[0] - tick * 1.4, f"{cell['delta'].sum():+.3g}", ha="center", va="center", fontsize=7,
+                color=th["green"] if cell["delta"].sum() >= 0 else th["red"])
+    ax.set_xlim(-0.6, len(bars_) - 0.4)
+    ax.set_ylim(prices[0] - tick * 2.2, prices[-1] + tick)
+    ax.set_xticks(range(len(bars_)))
+    ax.set_xticklabels([pd.Timestamp(b).strftime("%H:%M") for b in bars_], fontsize=8)
+    ax.set_title(f"{title}  (sell | buy, bar delta below, gold = most traded price)")
+    _style(fig, ax, th)
+    ax.grid(False)
+    return fig
+
+
+def volume_profile_chart(profile, theme: str = "dark", title: str = "Volume profile"):
+    """Horizontal volume-by-price -> Figure, with the point of control and value area marked.
+
+    ``profile`` is the dict from :func:`edgekit.orderflow.volume_profile`.
+    """
+    plt = _plt()
+    th = THEMES[theme]
+    s = profile["profile"]
+    px = s.index.to_numpy(float)
+    tick = float(np.min(np.diff(px))) if len(px) > 1 else 1.0
+    inside = (px >= profile["val"]) & (px < profile["vah"])
+    fig, ax = plt.subplots(figsize=(6.2, 6.4))
+    ax.barh(px, s.to_numpy(), height=tick * 0.9, color=np.where(inside, _palette(th)[0], th["muted"]), alpha=.85, lw=0)
+    ax.axhline(profile["poc"], color=th["gold"], lw=1.2, label=f"POC {profile['poc']:,.2f}")
+    ax.axhline(profile["vah"], color=th["muted"], lw=0.8, ls="--", label=f"VAH {profile['vah']:,.2f}")
+    ax.axhline(profile["val"], color=th["muted"], lw=0.8, ls="--", label=f"VAL {profile['val']:,.2f}")
+    ax.set_title(title)
+    ax.set_xlabel("volume")
+    ax.legend(loc="lower right", fontsize=8)
+    _style(fig, ax, th)
+    return fig
+
+
+def depth_chart(bids, asks, theme: str = "dark", title: str = "Order book depth"):
+    """Cumulative resting size on each side of the mid -> Figure. Both sides are best-first [[price, size], ...]."""
+    plt = _plt()
+    th = THEMES[theme]
+    b, a = np.asarray(bids, float).reshape(-1, 2), np.asarray(asks, float).reshape(-1, 2)
+    fig, ax = plt.subplots(figsize=(9, 4.2))
+    ax.step(b[:, 0], np.cumsum(b[:, 1]), where="post", color=th["green"], lw=1.4)
+    ax.fill_between(b[:, 0], np.cumsum(b[:, 1]), step="post", color=th["green"], alpha=.22, lw=0)
+    ax.step(a[:, 0], np.cumsum(a[:, 1]), where="post", color=th["red"], lw=1.4)
+    ax.fill_between(a[:, 0], np.cumsum(a[:, 1]), step="post", color=th["red"], alpha=.22, lw=0)
+    tot_b, tot_a = float(b[:, 1].sum()), float(a[:, 1].sum())
+    imb = (tot_b - tot_a) / (tot_b + tot_a) if tot_b + tot_a > 0 else 0.0
+    ax.set_title(f"{title}  (imbalance {imb:+.2f})")
+    ax.set_xlabel("price")
+    ax.set_ylabel("cumulative size")
+    _style(fig, ax, th)
+    return fig
+
+
+def book_heatmap_chart(heat, theme: str = "dark", title: str = "Resting liquidity"):
+    """Depth heatmap -> Figure: resting size by price through time, with the mid drawn on top.
+
+    ``heat`` is the dict from :func:`edgekit.orderflow.book_heatmap`. Brightness is log size, so walls
+    show as bright horizontal bands and pulled liquidity as bands that stop.
+    """
+    plt = _plt()
+    th = THEMES[theme]
+    z = np.log1p(heat["bids"] + heat["asks"])
+    fig, ax = plt.subplots(figsize=(11, 5))
+    n = z.shape[1]
+    ax.imshow(z, origin="lower", aspect="auto", cmap="magma" if theme == "dark" else "YlOrBr",
+              extent=(0, n, heat["prices"][0], heat["prices"][-1]), interpolation="nearest",
+              vmax=float(np.quantile(z[z > 0], 0.995)) if (z > 0).any() else 1.0)
+    ax.plot(np.arange(n) + 0.5, heat["mid"], color="#ffffff" if theme == "dark" else "#111111", lw=1.0)
+    step = max(1, n // 8)
+    ax.set_xticks(np.arange(0, n, step))
+    ax.set_xticklabels([pd.Timestamp(t).strftime("%H:%M:%S") for t in heat["times"][::step]], fontsize=7)
+    ax.set_title(title)
+    _style(fig, ax, th)
+    ax.grid(False)
+    return fig

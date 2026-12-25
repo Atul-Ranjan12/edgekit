@@ -23,7 +23,7 @@ modules that need them import lazily, so ``import edgekit`` always works on nump
 """
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 # submodules — all importable with only numpy+pandas present
 from . import (
@@ -43,6 +43,7 @@ from . import (
     monitor,
     optimize,
     options,
+    orderflow,
     playground,
     portfolio,
     report,
@@ -173,7 +174,7 @@ __all__ = [
     # submodules
     "allocate", "challenge", "core", "costs", "data", "dependence", "engine", "execution",
     "factors", "indicators", "metrics", "microstructure", "ml", "monitor", "optimize",
-    "options", "playground", "portfolio", "report", "risk", "sim", "sizing", "strategy",
+    "options", "orderflow", "playground", "portfolio", "report", "risk", "sim", "sizing", "strategy",
     "timeseries", "validation", "viz",
     # optimize
     "min_variance", "max_sharpe", "efficient_frontier", "equal_risk_contribution",

@@ -10,7 +10,7 @@ edgekit is the reusable core extracted from a large quant-research repo. It repl
 indicator (`hawkes`) that was pasted 52 times, the trade-stats builder pasted ~47
 times, the permutation test ~60 times — each now lives in exactly one place, with tests.
 
-Free and open source under the [MIT licence](LICENSE). Docs and a browser playground: https://www.edgekit.pro
+Free and open source under the [Apache 2.0 licence](LICENSE). Docs and a browser playground: https://www.edgekit.pro
 
 ## Install
 
@@ -94,6 +94,7 @@ edges. Bring your own strategy by subclassing `edgekit.strategy.BaseStrategy`.
 | `costs` | CostModel (fraction & pips) · `cost_stress` ×1/2/3 |
 | `execution` | Almgren-Chriss · sqrt-impact law · TWAP/VWAP schedules · implementation shortfall |
 | `microstructure` | Roll & Corwin-Schultz spreads · Amihud · Kyle lambda · VPIN · tick rule |
+| `orderflow` | free order-flow + order-book data to your own disk · delta, CVD, footprint, volume profile · book imbalance, microprice, OFI, depth heatmap |
 | `metrics` | trade_stats · equity_stats · sharpe/sortino/pf/max_dd/mar · MAE/MFE · PSR · edge decay · capacity |
 | `risk` | VaR/CVaR (historical, Gaussian, Cornish-Fisher) · **EVT** (GPD, Hill) · drawdown shape |
 | `dependence` | rank correlations · Gaussian/t copulas · tail dependence · correlation MST |
@@ -148,11 +149,33 @@ The load-bearing ones: **causality property tests** (perturb future bars, assert
 doesn't move), **no-edge-gives-non-significant-p** (the gauntlet refuses to bless noise),
 and **tree-export round-trip** (cloud-safe cBot inference matches sklearn within 1e-6).
 
+## Free order-flow data, on your own disk
+
+Trades with their aggressor side, and order-book depth, from free public archives (no key, no account,
+nothing passes through an edgekit server):
+
+```bash
+edgekit-orderflow BTCUSDT --start 2026-07-01 --end 2026-12-24   # six months of 1-minute order flow, about 40 MB
+edgekit-orderflow BTCUSDT --kind bookDepth                      # resting size by distance from the mid (futures)
+python examples/orderflow_sample.py                             # CVD, footprint, profile, depth and heatmap charts
+```
+
+```python
+from edgekit import orderflow as of
+
+bars = of.download_history("BTCUSDT", "2026-07-01", "2026-12-24")   # OHLCV + buy_volume, sell_volume, delta, trades, cvd
+bars = of.fetch_flow_klines("BTCUSDT", "4h", "2018-01-01")          # years of bars with delta, no trade files needed
+book = of.fetch_depth("BTCUSDT", 1000)                              # the live book
+```
+
+Sources, limits and every function: https://www.edgekit.pro/docs/api/orderflow
+
 ## Contributing
 
 Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
 
-[MIT](LICENSE). Use it, change it, ship it, including commercially. edgekit is research software, provided
+[Apache 2.0](LICENSE), copyright 2026 Atul Ranjan. Use it, change it, ship it, including commercially; keep the
+licence and the [NOTICE](NOTICE) file with copies you pass on. edgekit is research software, provided
 without warranty. Nothing in it is investment advice, and a backtest is not a promise of future results.

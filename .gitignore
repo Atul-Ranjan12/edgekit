@@ -13,3 +13,5 @@ venv/
 .DS_Store
 *.parquet
 .cache/
+orderflow_data/
+orderflow_out/

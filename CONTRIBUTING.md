@@ -1,6 +1,6 @@
 # Contributing to edgekit
 
-Thanks for helping. edgekit is MIT licensed, and contributions are accepted under the same licence.
+Thanks for helping. edgekit is licensed under Apache 2.0, and contributions are accepted under the same licence.
 
 ## Set up
 

@@ -47,6 +47,7 @@ allocate, monitor` plus the `viz` chart vocabulary. The exact list is `__all__` 
 - [`engine`](#engine)
 - [`costs`](#costs)
 - [`microstructure`](#microstructure)
+- [`orderflow`](#orderflow)
 - [`execution`](#execution)
 - [`metrics`](#metrics)
 - [`risk`](#risk)
@@ -998,6 +999,26 @@ grid = cost_stress(run)          # {1.0: {...}, 2.0: {...}, 3.0: {...}}
 ```
 
 ---
+
+## orderflow
+
+`edgekit.orderflow` — real order flow and order-book data from free public sources, downloaded to
+your own disk, plus the measures and loaders that turn it into something a strategy can use. Sign
+convention: +1 the buyer crossed the spread, -1 the seller did.
+
+| Group | Functions |
+|---|---|
+| Download | `download_history(symbol, start, end, out_dir, kind, market, bars)`, `history_urls`, `download`; command line `edgekit-orderflow` |
+| Trades | `load_agg_trades`, `fetch_agg_trades`, `load_tardis_trades`, `as_trades`, `flow_bars(trades, rule)`, `fetch_flow_klines`, `add_flow`, `has_flow` |
+| Measures | `delta`, `cvd(bars, window=None)`, `delta_divergence`, `absorption`, `large_trades`, `footprint`, `footprint_imbalance`, `volume_profile` |
+| Book | `fetch_depth`, `record_depth`, `load_book_snapshots`, `book_arrays`, `load_book_depth`, `depth_band_imbalance`, `spread`, `book_imbalance`, `microprice`, `ofi`, `depth_curve`, `slippage`, `walls`, `book_heatmap` |
+
+`download_history` turns each day of raw trades into flow bars (OHLCV, `buy_volume`, `sell_volume`,
+`delta`, `trades`, `vwap`, `cvd`) and deletes the raw file unless `keep_raw=True`; days already on
+disk are skipped. `kind` is `aggTrades` (spot or futures), `bookDepth` or `metrics` (futures only).
+All measures are causal but include their own bar: `lag()` them before deciding with them. Trades go
+back years; the full order book has no free history, only depth bands and sample days. Charts:
+`viz.cvd_panel`, `footprint_chart`, `volume_profile_chart`, `depth_chart`, `book_heatmap_chart`.
 
 ## microstructure
 

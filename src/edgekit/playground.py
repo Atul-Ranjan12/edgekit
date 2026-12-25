@@ -99,12 +99,23 @@ def build(cls: type, params: dict | None = None) -> BaseStrategy:
     return cls(**kw)
 
 
-def make_bars(t_ms, o, h, l, c, v=None) -> pd.DataFrame:
-    """Build the OHLC frame from raw columns (epoch milliseconds, UTC)."""
+def make_bars(t_ms, o, h, l, c, v=None, buy=None, trades=None) -> pd.DataFrame:
+    """Build the OHLC frame from raw columns (epoch milliseconds, UTC).
+
+    With ``buy`` (buy-aggressor volume per bar) the frame also carries order flow:
+    ``buy_volume``, ``sell_volume`` and ``delta``. ``trades`` is the number of trades in the bar.
+    CVD is left out on purpose: it is a running sum, so strategies take it from
+    ``edgekit.orderflow.cvd(bars)`` and it stays right when the bars are shuffled.
+    """
     idx = pd.DatetimeIndex(np.asarray(t_ms, "float64").astype("int64").astype("datetime64[ms]")).as_unit("ns")
     d = {"open": o, "high": h, "low": l, "close": c}
     if v is not None:
         d["volume"] = v
+        if buy is not None and len(buy) == len(v):
+            vol, b = np.array(v, float), np.array(buy, float)
+            d["buy_volume"], d["sell_volume"], d["delta"] = b, vol - b, 2.0 * b - vol
+    if trades is not None and len(trades) == len(c):
+        d["trades"] = trades
     return as_ohlc(pd.DataFrame({k: np.array(x, float) for k, x in d.items()}, index=idx))
 
 
@@ -653,10 +664,12 @@ def _permuted(bars: pd.DataFrame, seed: int) -> pd.DataFrame:
     cols = [bars[k].to_numpy(float) for k in ("open", "high", "low", "close")]
     o, h, l, c = permute_ohlc(*cols, np.random.default_rng(seed))
     d = {"open": o, "high": h, "low": l, "close": c}
-    if "volume" in bars.columns:
-        v = bars["volume"].to_numpy(float)
-        j = np.random.default_rng(seed).permutation(len(v) - 1)  # the same shuffle permute_ohlc drew
-        d["volume"] = np.concatenate([v[:1], v[1:][j]])
+    extra = [k for k in bars.columns if k not in d]  # volume and order flow travel with their bar
+    if extra:
+        j = np.random.default_rng(seed).permutation(len(bars) - 1)  # the same shuffle permute_ohlc drew
+        for k in extra:
+            v = bars[k].to_numpy(float)
+            d[k] = np.concatenate([v[:1], v[1:][j]])
     return pd.DataFrame(d, index=bars.index)
 
 
