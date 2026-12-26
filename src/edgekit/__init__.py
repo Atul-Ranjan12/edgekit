@@ -23,7 +23,7 @@ modules that need them import lazily, so ``import edgekit`` always works on nump
 """
 from __future__ import annotations
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 # submodules — all importable with only numpy+pandas present
 from . import (

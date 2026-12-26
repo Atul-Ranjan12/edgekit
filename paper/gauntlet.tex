@@ -500,8 +500,9 @@ opportunity costs nothing, a false one costs capital.
 gauntlet reduces the chance of trading noise; it does not promise profit.
 \item \textbf{The evidence above is simulated.} That is deliberate, since truth is only known in a simulation, but
 real markets have fat tails, gaps and regime changes that our simple markets lack.
-\item \textbf{It tests one strategy on one market at a time,} with a simple cost model and one position. Portfolio
-effects, market impact and position sizing need separate work.
+\item \textbf{It tests one strategy on one market at a time,} with a simple cost model and one position. The book
+report adds strategies together on one account, but a book is not itself put through the gauntlet. Market impact
+needs separate work.
 \item \textbf{The count of tries can be gamed} by testing ideas elsewhere and bringing only the winner. The tool
 cannot know what it was not shown.
 \end{itemize}
@@ -536,9 +537,96 @@ test compares any filter with removing the same number of trades at random, whic
 \enquote{trade less}. A portfolio check shows whether two strategies lose at the same time.
 \item \textbf{Free data.} Crypto prices, order flow and the live order book load directly from public exchange
 feeds; stocks and forex load with the visitor's own free data key; any CSV file can be dropped in.
+\item \textbf{More than one strategy.} Custom indicators drawn on the chart, walk-forward tuning, research
+missions that work through a plan of experiments, and a report for a whole book of strategies are described in the
+next section.
 \item \textbf{Practice and planning.} Replay the market bar by bar and trade it by hand, simulate a funded-account
 challenge with drawdown limits, run Monte Carlo on the trade list, and export a written trade plan.
 \end{itemize}
+
+\section{From one test to a research process}
+
+A verdict on one strategy is the end of a process, and most of the damage is done earlier: in what gets tried, how
+often, and what is kept. The playground therefore applies the same rules to the steps around the gauntlet. Each of
+the four tools below is small. What they share is that none of them can make a result look better than it is.
+
+\subsection*{Indicators that are checked before they are believed}
+
+An indicator is a function of the price bars that returns one line or several. Written by hand or by the assistant,
+it is drawn on the chart at once: lines near the price on the price, others in their own pane. Two checks run before
+anyone reads it.
+
+\begin{itemize}
+\item \textbf{Does it repaint?} The indicator is recomputed on history cut short at five points. If a past value
+differs from the value computed with the full history, the line changes after the fact, and what the chart shows
+could never have been traded. Centred windows, negative shifts and scaling by the whole series are the usual causes.
+\item \textbf{Does it say anything about what comes next?} For lines that are not price levels, the playground
+reports the rank correlation between the value at a bar's close and the return over the next 1, 5 and 20 bars.
+\end{itemize}
+
+As an example, an \enquote{efficiency ratio} (net move over 30 bars divided by the distance travelled) on eight years
+of four-hour Bitcoin bars does not repaint, and its rank correlations with the next 1, 5 and 20 bars are $+0.008$,
+$+0.024$ and $+0.012$, with $t$-values of 1.0, 1.4 and 0.4. That is the honest answer for most indicators: a useful
+description of the market, and no signal on its own. The measurement is made on the same data and before costs, so
+even a large value is only a reason to write a rule and test it.
+
+\subsection*{Walk-forward tuning}
+
+Tuning a setting on all the data and then reporting the result on the same data is the commonest way to fit noise.
+Walk-forward asks the fair question. History is cut into folds. In each fold the value with the best Sharpe ratio on
+everything before it is traded on the next stretch, which the tuning never saw. The result is set beside the
+untouched default over the same stretches.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lrr}
+\toprule
+ & Retuned each fold & Default, never retuned \\
+\midrule
+Trades on unseen stretches & 127 & 90 \\
+Total result & $+9.8$R & $+16.7$R \\
+Average per trade & $+0.08$R & $+0.19$R \\
+\bottomrule
+\end{tabular}
+\caption{Walk-forward on the slow average of a 20/100 moving-average cross, Bitcoin four-hour bars, four folds, four
+candidate values. In the tuning windows the chosen values averaged $+1.1$R a trade. On the unseen stretches they
+kept 7\% of that, and did worse than leaving the setting alone.}
+\end{table}
+
+The lesson of the table is general. The tuned value looked far better in every training window, and it was worth
+less than the default where it counted. Every value tried in a walk-forward is also added to the count of tries.
+
+\subsection*{Research missions}
+
+A person can ask the assistant to keep working until it finds something. This is the most dangerous request in
+strategy research, because a search that runs until it succeeds will always succeed. A mission is allowed under four
+rules.
+
+\begin{enumerate}
+\item \textbf{A written plan.} Before the first test the assistant lists its experiments: the rule, why it might
+work, and the result that would kill it. The plan is shown to the user and its size is capped.
+\item \textbf{One hypothesis at a time.} Each experiment is registered before it is tested and has a small budget of
+backtests.
+\item \textbf{Every try is counted.} All configurations from all experiments go into the same ledger, so the
+deflated Sharpe test in a long mission asks for a stronger result than in a short one.
+\item \textbf{Outcomes are checked.} The assistant cannot record an experiment as \enquote{survived} or
+\enquote{promising} unless the gauntlet's own verdict on that strategy says so.
+\end{enumerate}
+
+The lab keeps the assistant going between its replies and stops the mission when an experiment survives, the plan is
+spent, the user presses stop, or two rounds pass without progress. In a three-experiment mission on Bitcoin
+four-hour bars with textbook ideas, a volatility-gated breakout and a Bollinger-band reversion were recorded dead.
+The third, a breakout with an order-flow filter, passed nine of the ten checks. In a short session it came out
+\enquote{promising, not proven}. In a longer session, with 56 configurations already counted on that market, the
+deflated Sharpe test killed it. The rules and the data were the same; what differed was how much had been searched.
+\enquote{Nothing survived} is a valid ending, and the most common one.
+
+\subsection*{A report for the whole book}
+
+Several strategies and markets can be combined on one account. The book report shows the combined balance, the
+worst drop with open positions included, each year and month, how the legs move together week by week, each leg on
+its own, and whether each leg has been through the gauntlet. It opens as one self-contained page that can be saved
+and downloaded. A book is a sum of backtests. It is not a tested object, and the report says so on its last line.
 
 \section{Reproducing this paper}
 

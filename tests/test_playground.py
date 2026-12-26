@@ -335,3 +335,50 @@ def test_gauntlet_rules_can_be_changed_and_are_reported():
     assert v["rules"] == "custom pass marks" and "easier" in v["headline"] and v["custom_rules"] == {"min_trades_pass": 40.0}  # noqa: E501
     strict = pg.verdict(gates, {"perm_p_fail": 0.01, "perm_p_pass": 0.005})
     assert "easier" not in strict["headline"]
+
+
+IND = '''
+import numpy as np
+from edgekit.indicators import sma
+def indicator(bars, n=20):
+    """Distance from the average"""
+    c = bars["close"].to_numpy(float)
+    return {"avg": sma(c, n), "dist": c / sma(c, n) - 1}
+'''
+
+
+def test_indicator_lines_panes_and_study():
+    bars = market(3000, seed=2)
+    out = pg.indicator(IND, bars)
+    assert out["name"] == "Distance from the average" and out["params"] == {"n": 20} and out["repaints"] == []
+    avg, dist = out["lines"]
+    assert (avg["pane"], dist["pane"]) == ("price", "own") and len(dist["values"]) == len(bars)
+    assert avg["study"] is None                         # a level on the price scale is not studied as a signal
+    assert set(dist["study"]["rank_correlation_with_next_bars"]) == {"1", "5", "20"}
+    assert pg.indicator(IND, bars, {"n": 50})["params"] == {"n": 50}
+    json.dumps(out, allow_nan=False)
+
+
+def test_indicator_that_repaints_is_caught():
+    code = "def indicator(bars, n=10):\n    return bars['close'].rolling(n, center=True).mean()\n"
+    out = pg.indicator(code, market(3000, seed=2))
+    assert out["repaints"] == ["value"] and out["lines"][0]["study"] is None and "Repaints" in out["notes"][0]
+
+
+def test_indicator_loader_messages():
+    bars = market(1000, seed=2)
+    with pytest.raises(pg.StrategyError, match="No indicator found"):
+        pg.indicator("x = 1", bars)
+    with pytest.raises(pg.StrategyError, match="one value per bar"):
+        pg.indicator("def indicator(bars):\n    return [1.0, 2.0]\n", bars)
+    with pytest.raises(pg.StrategyError, match="Unknown parameter"):
+        pg.indicator(IND, bars, {"nope": 3})
+
+
+def test_a_crash_on_shuffled_data_is_not_scored_as_a_loss():
+    code = TREND.replace("def prepare(self, bars):", "def prepare(self, bars):\n        raise ValueError('x')", 1)
+    assert "raise ValueError" in code
+    assert pg.perm_batch(code, market(1500), [0, 1, 2]) == []
+    g = pg.gate_permutation(5.0, [])
+    assert g["status"] == "fail"
+    json.dumps(g, allow_nan=False)

@@ -313,6 +313,15 @@ def _side(r):
     return {"n": int(len(r)), "ev": float(r.mean()) if len(r) else 0.0, "pf": _pf(r), "total": float(r.sum())}
 
 
+def _ppy(daily) -> float:
+    """Trading days in a year for this market: 365 when it trades every day, 252 when it closes at weekends."""
+    idx = getattr(daily, "index", None)
+    if idx is None or len(idx) < 30:
+        return 365.0
+    span = (idx[-1] - idx[0]).total_seconds() / DAY
+    return 365.0 if span <= 0 or len(idx) / span > 0.85 else 252.0
+
+
 def summarize(sim: dict, bars: pd.DataFrame) -> dict:
     """Headline statistics, all net of cost and in R. Drawdown is marked to market."""
     tr = sim["trades"]
@@ -334,13 +343,13 @@ def summarize(sim: dict, bars: pd.DataFrame) -> dict:
         "win_rate": float((r > 0).mean()) if len(r) else 0.0, "pf": _pf(r),
         "avg_win": float(r[r > 0].mean()) if (r > 0).any() else 0.0,
         "avg_loss": float(r[r <= 0].mean()) if (r <= 0).any() else 0.0,
-        "sharpe": sharpe(daily.to_numpy(), 365.0), "ann_r": ann,
+        "sharpe": sharpe(daily.to_numpy(), _ppy(daily)), "ann_r": ann,
         "max_dd_r": float(mdd), "booked_dd_r": float(booked), "mar": float(ann / mdd) if mdd > 0 else 0.0,
         "avg_bars": float(np.mean([t["xi"] - t["ei"] for t in tr])) if tr else 0.0,
         "exposure": float(sim["exposure"]), "unfilled": int(sim["unfilled"]), "bad_exit": int(sim["bad_exit"]),
         "entry_bar_unclear": int(sim.get("unclear", 0)),
         "long": _side(r[d > 0]), "short": _side(r[d < 0]),
-        "hold_return": float(bh[-1] - 1), "hold_sharpe": sharpe(mkt.to_numpy(), 365.0),
+        "hold_return": float(bh[-1] - 1), "hold_sharpe": sharpe(mkt.to_numpy(), _ppy(mkt)),
         "hold_dd": float((1 - bh / np.maximum.accumulate(bh)).max()),
     }
 
@@ -693,7 +702,9 @@ def gate_beta(code: str, bars: pd.DataFrame, params: dict | None = None, cost: C
     R = gauntlet_rules(rules)
     cls = load_strategy(code)
     sim = simulate(bars, build(cls, params), cost, warmup)
-    y, x = (s.to_numpy(float) for s in _daily(sim, bars))
+    yd, xd = _daily(sim, bars)
+    ppy = _ppy(yd)
+    y, x = yd.to_numpy(float), xd.to_numpy(float)
     if len(y) < 60 or y.std() == 0 or x.std() == 0:
         return _gate("beta", "Alpha, not beta", "fail", "Not enough daily history to separate alpha from beta.")
     X = np.column_stack([np.ones(len(x)), x])
@@ -703,8 +714,8 @@ def gate_beta(code: str, bars: pd.DataFrame, params: dict | None = None, cost: C
     corr = float(np.corrcoef(x, y)[0, 1])
     st = "pass" if t >= R["alpha_t_pass"] else "warn" if t >= R["alpha_t_warn"] else "fail"
     return _gate("beta", "Alpha, not beta", st,
-                 f"After removing market exposure, alpha is {b[0] * 365:+.1f}R a year (t = {t:.2f}). "
-                 f"Correlation with holding the coin: {corr:+.2f}.", alpha=float(b[0] * 365), t=t, corr=corr)
+                 f"After removing market exposure, alpha is {b[0] * ppy:+.1f}R a year (t = {t:.2f}). "
+                 f"Correlation with holding the coin: {corr:+.2f}.", alpha=float(b[0] * ppy), t=t, corr=corr)
 
 
 def sweep_grid(code: str, params: dict | None = None, limit: int = 24) -> list[dict]:
@@ -775,8 +786,8 @@ def perm_batch(code: str, bars: pd.DataFrame, seeds: list[int], params: dict | N
         try:
             sim = simulate(_permuted(bars, int(s)), build(cls, params), cost, warmup)
             out.append(float(sum(t["r"] for t in sim["trades"])))
-        except Exception:  # noqa: BLE001 — a crash on noise must not flatter the strategy
-            out.append(0.0)
+        except Exception:  # noqa: BLE001 — a crash on noise says nothing, so the draw is dropped, not scored as a loss
+            continue
     return out
 
 
@@ -784,6 +795,9 @@ def gate_permutation(real: float, null: list[float], rules: dict | None = None) 
     """Gate 7 — how often does a shuffled market do as well? The decisive test."""
     R = gauntlet_rules(rules)
     a = np.asarray(null, float)
+    if not len(a):
+        return _gate("permutation", "Permutation test", "fail",
+                     "The strategy could not run on any shuffled market, so there is nothing to compare it with.")
     p = float((a >= real).sum() + 1) / (len(a) + 1)
     st = "fail" if p >= R["perm_p_fail"] or real <= 0 else "warn" if p >= R["perm_p_pass"] else "pass"
     return _gate("permutation", "Permutation test", st,
@@ -822,7 +836,8 @@ def random_twin(strat: BaseStrategy, profile: dict, seed: int = 0) -> BaseStrate
 
 def entry_profile(trades: list[dict], n_bars: int, exposure: float, warmup: int = WARMUP) -> dict:
     """How often, which way and how wide the real strategy trades: what a random twin must match."""
-    flat = max((1.0 - exposure) * max(n_bars - warmup, 1), 1.0)
+    # entry() was also asked on every bar it then entered on, and those bars count as in the market
+    flat = max((1.0 - exposure) * max(n_bars - warmup, 1), 1.0) + len(trades)
     stops = [t["stop_dist"] / t["entry"] for t in trades if t["entry"] > 0 and t["stop_dist"] > 0]
     long = float(np.mean([t["dir"] > 0 for t in trades])) if trades else 0.5
     return _clean({"p": min(len(trades) / flat, 1.0), "long": long, "stops": stops[:: max(len(stops) // 400, 1)]})
@@ -1077,9 +1092,9 @@ def compare_change(code: str, bars: pd.DataFrame, changes: dict, params: dict | 
         diff = (db - da).to_numpy()
         n, blk = len(diff), 7
         starts = rng.integers(0, max(n - blk, 1), size=(draws, max(n // blk, 1)))
-        means = np.array([np.concatenate([diff[s:s + blk] for s in row]).mean() for row in starts]) * 365.0
+        means = np.array([np.concatenate([diff[s:s + blk] for s in row]).mean() for row in starts]) * _ppy(da)
         lo, hi = np.quantile(means, [0.05, 0.95])
-        out["control"] = {"kind": "bootstrap of the daily difference in weekly blocks", "difference_r_per_year": float(diff.mean() * 365.0),  # noqa: E501
+        out["control"] = {"kind": "bootstrap of the daily difference in weekly blocks", "difference_r_per_year": float(diff.mean() * _ppy(da)),  # noqa: E501
                           "range_5_to_95": [float(lo), float(hi)], "p_no_better": float((means <= 0).mean())}
         if lo > 0:
             v, why = "helps", "The improvement stays positive across resampled histories."
@@ -1091,3 +1106,133 @@ def compare_change(code: str, bars: pd.DataFrame, changes: dict, params: dict | 
     out["reading"] = (why + " Either way this counts as one more configuration tried, and a change chosen after looking at "  # noqa: E501
                       "results still needs the gauntlet.")
     return _clean(out)
+
+
+# --------------------------------------------------------------------------- #
+# indicators: a function of the bars, drawn on the chart and studied before it is traded
+# --------------------------------------------------------------------------- #
+def load_indicator(code: str):
+    """Execute indicator source and return its ``indicator(bars, ...)`` function."""
+    ns: dict = {"__name__": "indicator"}
+    exec(compile(code, "strategy.py", "exec"), ns)  # noqa: S102 — sandboxed by the caller
+    fn = ns.get("indicator")
+    if not callable(fn):
+        raise StrategyError("No indicator found. Define a function: def indicator(bars, n=20): "
+                            "that returns one array, or a dict of named arrays, with one value per bar.")
+    return fn
+
+
+def indicator_params(fn) -> dict:
+    """Tunable parameters = the keyword defaults after ``bars``."""
+    out = {}
+    for i, (name, p) in enumerate(inspect.signature(fn).parameters.items()):
+        if i == 0 or p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+            continue
+        if p.default is p.empty:
+            raise StrategyError(f"Parameter '{name}' needs a default value.")
+        if isinstance(p.default, (bool, int, float, str)):
+            out[name] = p.default
+    return out
+
+
+def _indicator_lines(fn, bars: pd.DataFrame, params: dict | None = None, limit: int = 6) -> dict:
+    base, kw = indicator_params(fn), {}
+    for k, v in (params or {}).items():
+        if k not in base:
+            raise StrategyError(f"Unknown parameter '{k}'. This indicator has: {', '.join(base) or 'none'}.")
+        kw[k] = int(round(v)) if type(base[k]) is int else v
+    out = fn(bars, **kw)
+    if isinstance(out, (np.ndarray, pd.Series, list, tuple)):
+        out = {"value": out}
+    if not isinstance(out, dict) or not out:
+        raise StrategyError("indicator() must return an array, or a dict of named arrays.")
+    lines = {}
+    for k, v in list(out.items())[:limit]:
+        a = np.asarray(v, dtype=float)
+        if a.ndim != 1 or len(a) != len(bars):
+            raise StrategyError(f"'{k}' has {a.shape} values for {len(bars)} bars. Return one value per bar.")
+        lines[str(k)] = a
+    return lines
+
+
+def _spearman(a: np.ndarray, b: np.ndarray) -> float | None:
+    ok = np.isfinite(a) & np.isfinite(b)
+    if ok.sum() < 200:
+        return None
+    ra, rb = pd.Series(a[ok]).rank().to_numpy(), pd.Series(b[ok]).rank().to_numpy()
+    if ra.std() == 0 or rb.std() == 0:
+        return None
+    return float(np.corrcoef(ra, rb)[0, 1])
+
+
+def indicator(code: str, bars: pd.DataFrame, params: dict | None = None,
+              horizons: tuple[int, ...] = (1, 5, 20)) -> dict:
+    """Run an indicator, check that it does not repaint, and measure what it says about the next bars.
+
+    Repainting: the indicator is recomputed on history cut short at several points. If the value at the
+    last bar of a cut differs from the value the full history gives that bar, the line changes after the
+    fact and cannot be traded as drawn.
+
+    The study is the rank correlation between the value at a bar's close and the return over the next
+    h bars, with the average next-5-bar return in each fifth of the indicator's range. It is measured on
+    the same data it is shown on, before costs: a reason to test a rule, never a result.
+    """
+    fn = load_indicator(code)
+    lines = _indicator_lines(fn, bars, params)
+    c, n = bars["close"].to_numpy(float), len(bars)
+    repaints: set[str] = set()
+    for f in (0.5, 0.65, 0.8, 0.9, 0.97):
+        k = int(n * f)
+        if k < 60 or k >= n:
+            continue
+        try:
+            part = _indicator_lines(fn, bars.iloc[:k], params)
+        except Exception:  # noqa: BLE001 — a cut too short for the indicator proves nothing either way
+            continue
+        for name, full in lines.items():
+            a, b = part.get(name, np.array([np.nan]))[-1], full[k - 1]
+            both = np.isfinite(a) and np.isfinite(b)
+            same = math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-9) if both else np.isfinite(a) == np.isfinite(b)
+            if not same:
+                repaints.add(name)
+    out_lines = []
+    for name, a in lines.items():
+        ok = np.isfinite(a)
+        if not ok.any():
+            out_lines.append({"name": name, "pane": "own", "values": [None] * n, "repaints": name in repaints,
+                              "empty": True})
+            continue
+        on_price = bool(ok.mean() >= 0.3 and np.median(np.abs(a[ok] / c[ok] - 1)) <= 0.3)
+        study = None
+        # A line on the price scale is a level, not a signal: levels drift with the market and correlate with anything.
+        if name not in repaints and not on_price and np.nanstd(a) > 0:
+            ic = {}
+            for h in horizons:
+                fwd = np.full(n, np.nan)
+                fwd[:-h] = np.log(c[h:] / c[:-h])
+                r = _spearman(a, fwd)
+                if r is not None:
+                    m = int((np.isfinite(a) & np.isfinite(fwd)).sum())
+                    ic[str(h)] = {"ic": round(r, 4), "t": round(r * math.sqrt(max(m / h - 2, 1)), 2)}
+            fwd5 = np.full(n, np.nan)
+            fwd5[:-5] = c[5:] / c[:-5] - 1
+            m = np.isfinite(a) & np.isfinite(fwd5)
+            fifths = None
+            if m.sum() >= 500:
+                q = pd.qcut(pd.Series(a[m]).rank(method="first"), 5, labels=False).to_numpy()
+                fifths = [round(float(fwd5[m][q == j].mean() * 1e4), 1) for j in range(5)]
+            if ic:
+                study = {"rank_correlation_with_next_bars": ic, "next_5_bar_return_bps_by_fifth_low_to_high": fifths}
+        out_lines.append({
+            "name": name, "pane": "price" if on_price else "own", "repaints": name in repaints,
+            "last": float(a[ok][-1]), "min": float(a[ok].min()), "max": float(a[ok].max()),
+            "values": [None if not math.isfinite(x) else float(f"{x:.7g}") for x in a.tolist()], "study": study,
+        })
+    notes = []
+    if repaints:
+        notes.append("Repaints: " + ", ".join(sorted(repaints)) + ". The value at a bar changed when later bars "
+                     "were added, so the line on the chart is not what you would have seen live. "
+                     "Shifted or centred windows are the usual cause.")
+    title = (fn.__doc__ or "").strip().split("\n")[0][:80] or "Indicator"
+    return _clean({"name": title, "params": {**indicator_params(fn), **(params or {})},
+                   "lines": out_lines, "repaints": sorted(repaints), "notes": notes, "bars": n})
