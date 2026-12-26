@@ -1,0 +1,17 @@
+{
+  "name": "edgekit",
+  "version": "0.4.0",
+  "description": "Quant research harness for Claude Code: backtests with honest fills, an audit and nine tests that try to break every result, multi-leg books with account limits, a sealed final year, and a count of everything tried.",
+  "author": {
+    "name": "edgekit"
+  },
+  "homepage": "https://edgekit.pro",
+  "license": "Apache-2.0",
+  "keywords": [
+    "quant",
+    "backtesting",
+    "trading",
+    "research",
+    "mcp"
+  ]
+}

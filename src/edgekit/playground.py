@@ -84,6 +84,7 @@ _RULE_SPEC: dict[str, tuple[float, float, float]] = {
     "dsr_pass": (0.95, 0.5, 0.999),            # deflated Sharpe probability
     "dsr_warn": (0.80, 0.3, 0.999),
     "transfer_share": (0.5, 0.0, 1.0),         # share of other markets that must be profitable untouched
+    "transfer_min_sharpe": (0.25, 0.0, 2.0),   # ... and "profitable" means at least this Sharpe, not a hair above zero
 }
 RULES: dict[str, float] = {k: v[0] for k, v in _RULE_SPEC.items()}
 
@@ -237,6 +238,24 @@ def simulate(bars: pd.DataFrame, strat: BaseStrategy, cost: CostModel | None = N
     o, h, l, c = (bars[k].to_numpy(float) for k in ("open", "high", "low", "close"))
     n = len(bars)
     per_day = DAY / _step_seconds(bars.index)
+    roll = None
+    if getattr(cost, "rollover_hour", None) is not None:        # financing charged as whole days at a rollover hour
+        ts = bars.index.as_unit("ns").asi8 / 1e9
+        roll = np.floor((ts - float(cost.rollover_hour) * 3600.0) / DAY)
+
+    def held(a, b):
+        return (b - a) / per_day if roll is None else float(roll[b] - roll[a])
+    fcum = None
+    if getattr(cost, "signed_funding", False):      # funding as it was paid: longs pay a positive rate, shorts receive
+        if "funding" not in bars.columns:           # it. Replaces the flat per-day charge.
+            raise StrategyError("Signed funding needs a funding column in the bars (perp data fetched with funding).")
+        fcum = np.cumsum(np.nan_to_num(bars["funding"].to_numpy(float)))
+
+    def fee_r(q, i):
+        """Round trip plus financing from the entry bar to bar i, in R of one full unit."""
+        if fcum is None:
+            return cost.r_cost(q["e"], q["rpx"], held(q["ei"], i))
+        return (cost.spread_rt + q["d"] * (fcum[i] - fcum[q["ei"]])) * q["e"] / q["rpx"]
     if P is None:
         P = strat.prepare(bars)
     if not isinstance(P, dict):
@@ -250,12 +269,13 @@ def simulate(bars: pd.DataFrame, strat: BaseStrategy, cost: CostModel | None = N
 
     def close(i, px, reason):
         nonlocal realized, pos
-        days = (i - pos["ei"]) / per_day
-        gross = pos["d"] * (px - pos["e"]) / pos["rpx"]
-        fee = cost.r_cost(pos["e"], pos["rpx"], days)
+        z = pos["size"]
+        gross = z * pos["d"] * (px - pos["e"]) / pos["rpx"]
+        fee = z * fee_r(pos, i)
         trades.append({"ei": pos["ei"], "xi": i, "dir": pos["d"], "entry": pos["e"], "exit": px,
                        "stop_dist": pos["rpx"], "stop0": pos["e"] - pos["d"] * pos["rpx"], "gross": gross, "cost": fee,
-                       "r": gross - fee, "level": pos["level"], "reason": reason})
+                       "r": gross - fee, "level": pos["level"], "reason": reason,
+                       **({"size": z} if z != 1.0 else {}), **({"no_stop": True} if pos["free"] else {})})
         realized += gross - fee
         pos = None
 
@@ -270,7 +290,11 @@ def simulate(bars: pd.DataFrame, strat: BaseStrategy, cost: CostModel | None = N
                         unfilled += 1
                     else:
                         d = 1 if intent.direction > 0 else -1
-                        pos = {"d": d, "e": e, "stop": e - d * rpx, "rpx": rpx, "ei": i, "level": float(intent.level)}
+                        z = getattr(intent, "size", 1.0)
+                        z = float(z) if isinstance(z, (int, float)) and math.isfinite(z) and z > 0 else 1.0
+                        free = bool(getattr(intent, "no_stop", False))
+                        pos = {"d": d, "e": e, "stop": -d * math.inf if free else e - d * rpx, "rpx": rpx, "ei": i,
+                               "level": float(intent.level), "size": z, "free": free}
                         in_market += 1
                         hit = l[i] <= pos["stop"] if d > 0 else h[i] >= pos["stop"]
                         if hit and not _same(pos["level"], c[i]):
@@ -294,8 +318,7 @@ def simulate(bars: pd.DataFrame, strat: BaseStrategy, cost: CostModel | None = N
                     close(i, ex, "signal")
         mtm[i] = realized
         if pos is not None:
-            mtm[i] += (pos["d"] * (c[i] - pos["e"]) / pos["rpx"]
-                       - cost.r_cost(pos["e"], pos["rpx"], (i - pos["ei"]) / per_day))
+            mtm[i] += pos["size"] * (pos["d"] * (c[i] - pos["e"]) / pos["rpx"] - fee_r(pos, i))
     if pos is not None:
         close(n - 1, c[-1], "end of data")
         mtm[-1] = realized
@@ -503,13 +526,20 @@ def _gate(gid, title, status, summary, **data) -> dict:
     return _clean({"id": gid, "title": title, "status": status, "summary": summary, "data": data})
 
 
+_BAR_COLUMNS = ("open", "high", "low", "close", "volume", "buy_volume", "sell_volume", "delta", "trades")
+
+
 def _stub(bars, i, px):
     """History through bar i, where bar i has traded only as far as px and no further."""
     t = bars.iloc[: i + 1].copy()
     o = float(t["open"].iloc[i])
     t.iloc[i, [t.columns.get_loc(k) for k in ("high", "low", "close")]] = [max(o, px), min(o, px), px]
-    if "volume" in t.columns:
-        t.iloc[i, t.columns.get_loc("volume")] = 0.0
+    for k in ("volume", "buy_volume", "sell_volume", "delta", "trades"):   # the bar's final flow is not known yet
+        if k in t.columns:
+            t.iloc[i, t.columns.get_loc(k)] = 0.0
+    for k in t.columns:                                   # joined columns (funding, another market) are not known
+        if k not in _BAR_COLUMNS:                         # until the bar closes
+            t.iloc[i, t.columns.get_loc(k)] = np.nan
     return t
 
 
@@ -525,6 +555,12 @@ def _replay(cls, params, bars, trade, warmup) -> str | None:
     if intent is not None and intent.direction != 0 and (intent.direction > 0) == (trade["dir"] > 0):
         e = _fill(intent, *(float(b[k].iloc[i]) for k in ("open", "high", "low")))
         ok = e is not None and abs(e - trade["entry"]) <= 1e-6 * abs(trade["entry"])
+        z = getattr(intent, "size", 1.0)
+        if ok and abs((float(z) if isinstance(z, (int, float)) and math.isfinite(z) and z > 0 else 1.0)
+                      - trade.get("size", 1.0)) > 1e-6 * trade.get("size", 1.0):
+            return "position size changes when the bars after the entry are removed"
+        if ok and not _same(float(intent.stop_dist), trade["stop_dist"]):
+            return "stop distance changes when the bars after the entry are removed"
     if not ok:
         return ("entry disappears when the bars after it are removed" if at_close else
                 "entry uses the rest of its own bar: it is not taken when the bar has only reached the fill price")
@@ -535,8 +571,10 @@ def _replay(cls, params, bars, trade, warmup) -> str | None:
     strat = build(cls, params)
     P = strat.prepare(b)
     h, l, o = (b[k].to_numpy(float) for k in ("high", "low", "open"))
-    pos = {"d": trade["dir"], "e": trade["entry"], "stop": trade["stop0"], "rpx": trade["stop_dist"], "ei": i,
-           "level": trade["level"]}
+    pos = {"d": trade["dir"], "e": trade["entry"],
+           "stop": -trade["dir"] * math.inf if trade.get("no_stop") else trade["stop0"],
+           "rpx": trade["stop_dist"], "ei": i, "level": trade["level"], "size": trade.get("size", 1.0),
+           "free": bool(trade.get("no_stop"))}
     for k in range(i + 1, j + 1):
         d, stop = pos["d"], pos["stop"]
         if (l[k] <= stop) if d > 0 else (h[k] >= stop):
@@ -562,11 +600,14 @@ def _confirm(cls, params, bars, t, cost, warmup) -> bool:
         return simulate(b, build(cls, params), cost, warmup)["trades"]
 
     a = last(i, t["entry"], _same(t["level"], c[i]))
-    if not any(x["ei"] == i and x["dir"] == t["dir"] and _same(x["entry"], t["entry"]) for x in a):
+    def entry_same(x):                                     # every field fixed at the entry must be reproduced
+        return (x["ei"] == i and x["dir"] == t["dir"] and bool(x.get("no_stop")) == bool(t.get("no_stop"))
+                and all(_same(x.get(k, 1.0), t.get(k, 1.0)) for k in ("entry", "size", "stop_dist", "stop0", "level")))
+    if not any(entry_same(x) for x in a):
         return False
     if j == i or t["reason"] == "end of data":
         return True
-    return any(x["ei"] == i and x["xi"] == j and _same(x["exit"], t["exit"]) and x["reason"] != "end of data"
+    return any(entry_same(x) and x["xi"] == j and _same(x["exit"], t["exit"]) and x["reason"] == t["reason"]
                for x in last(j, t["exit"], _same(t["exit"], c[j])))
 
 
@@ -913,10 +954,13 @@ def gate_transfer(rows: list[dict], rules: dict | None = None) -> dict:
     rows = [r for r in rows if r.get("n", 0) >= 10]
     if not rows:
         return _gate("transfer", "Transfer to other coins", "skip", "No comparable markets were available.", rows=[])
-    good = sum(r["ev"] > 0 for r in rows)
+    need = R["transfer_min_sharpe"]
+    good = sum(r["ev"] > 0 and r.get("sharpe", need) >= need for r in rows)
+    weak = sum(r["ev"] > 0 for r in rows) - good
     st = "pass" if good > R["transfer_share"] * len(rows) else "warn"
     return _gate("transfer", "Transfer to other coins", st,
-                 f"Profitable without retuning on {good} of {len(rows)} other markets.", rows=rows)
+                 f"Holds up without retuning (Sharpe of {need:g} or more) on {good} of {len(rows)} other markets"
+                 + (f"; {weak} more made money but too little to count." if weak else "."), rows=rows)
 
 
 def verdict(gates: list[dict], rules: dict | None = None) -> dict:
@@ -1055,8 +1099,11 @@ def regimes(code: str, bars: pd.DataFrame, params: dict | None = None, cost: Cos
 
 
 def compare_change(code: str, bars: pd.DataFrame, changes: dict, params: dict | None = None,
-                   cost: CostModel | None = None, warmup: int = WARMUP, draws: int = 3000, seed: int = 11) -> dict:
+                   cost: CostModel | None = None, warmup: int = WARMUP, draws: int = 3000, seed: int = 11,
+                   control: str = "auto") -> dict:
     """Did changing these parameters help, or did it only change how much is traded?
+
+    ``control``: "auto" picks as described below; "removal" or "bootstrap" forces one.
 
     Runs the strategy as it is and with the change, then asks the question a research desk asks
     before keeping any improvement:
@@ -1082,7 +1129,12 @@ def compare_change(code: str, bars: pd.DataFrame, changes: dict, params: dict | 
         out["verdict"] = "too few trades to judge"
         out["reading"] = "One of the two versions has too few trades for any comparison to mean something."
         return _clean(out)
-    if len(rb) < 0.92 * len(ra):
+    if control == "removal" and len(rb) >= len(ra):
+        out["verdict"] = "random removal does not apply"
+        out["reading"] = ("The change does not take fewer trades, so there is nothing to remove at random. "
+                          "Use the bootstrap control.")
+        return _clean(out)
+    if control == "removal" or (control != "bootstrap" and len(rb) < 0.92 * len(ra)):
         k = len(rb)
         ev = np.array([rng.choice(ra, k, replace=False).mean() for _ in range(draws)])
         p_ev = float((ev >= rb.mean()).mean())
@@ -1147,6 +1199,19 @@ def indicator_params(fn) -> dict:
     return out
 
 
+def book_state(bars: pd.DataFrame) -> dict:
+    """What a strategy may know about the book it is a leg of, as of each bar's OPEN (so nothing from the bar itself):
+    open_long and open_short (positions the book's other legs held), and equity (the book's marked-to-market equity as a
+    fraction of its start, at the starting size). Outside a book the values are neutral: zeros and ones, in_book False.
+    The harness fills the book_* columns; a leg sees the legs listed before it in the book."""
+    n = len(bars)
+
+    def col(k, default):
+        return bars[k].to_numpy(float) if k in bars.columns else np.full(n, default)
+    return {"open_long": col("book_open_long", 0.0), "open_short": col("book_open_short", 0.0),
+            "equity": col("book_equity", 1.0), "in_book": "book_equity" in bars.columns}
+
+
 def _indicator_lines(fn, bars: pd.DataFrame, params: dict | None = None, limit: int = 6) -> dict:
     base, kw = indicator_params(fn), {}
     for k, v in (params or {}).items():
@@ -1156,6 +1221,9 @@ def _indicator_lines(fn, bars: pd.DataFrame, params: dict | None = None, limit: 
     out = fn(bars, **kw)
     if isinstance(out, (np.ndarray, pd.Series, list, tuple)):
         out = {"value": out}
+    if isinstance(out, dict) and isinstance(out.get("diagnostics"), dict):
+        out = dict(out)                                  # notes about the calculation: reported, not drawn
+        fn.__dict__["last_diagnostics"] = out.pop("diagnostics")
     if not isinstance(out, dict) or not out:
         raise StrategyError("indicator() must return an array, or a dict of named arrays.")
     lines = {}

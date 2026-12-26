@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "edgekit": {
+      "command": "edgekit-mcp",
+      "args": ["serve"],
+      "env": {
+        "EDGEKIT_WORKSPACE": "${CLAUDE_PROJECT_DIR}/.edgekit"
+      }
+    }
+  }
+}

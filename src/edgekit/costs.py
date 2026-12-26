@@ -20,6 +20,8 @@ class CostModel:
     """
     spread_rt: float = 0.0012
     swap_day: float = 0.0002
+    rollover_hour: int | None = None   # None: financing accrues pro rata. 0-23: a full day is charged at that UTC hour
+    signed_funding: bool = False       # True: the playground engine charges the bars' own "funding" column, signed
 
     def r_cost(self, entry_price: float, risk_per_unit: float, days: float) -> float:
         """Cost of one round trip expressed in R (divide dollar cost by the risk unit).
@@ -33,7 +35,7 @@ class CostModel:
 
     def scaled(self, mult: float) -> CostModel:
         """A copy with both components multiplied — the cost-stress knob."""
-        return CostModel(self.spread_rt * mult, self.swap_day * mult)
+        return CostModel(self.spread_rt * mult, self.swap_day * mult, self.rollover_hour, self.signed_funding)
 
 
 @dataclass(frozen=True)

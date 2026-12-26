@@ -39,10 +39,16 @@ class EntryIntent:
                     fills gap-aware at ``max(level, open)`` for longs so a gap-through
                     fills at the open, never the stale level.
     ``stop_dist`` : stop distance in price units — the R denominator.
+    ``size``      : optional position size as a multiple of one unit of risk (default 1). Read by the
+                    playground engine; the result of the trade in R is multiplied by it.
+    ``no_stop``   : optional. True makes ``stop_dist`` only the unit R is measured in (a volatility unit, for
+                    strategies that exit on time or signal): the playground engine then places no stop order.
     """
     direction: int
     level: float
     stop_dist: float
+    size: float = 1.0
+    no_stop: bool = False
 
 
 @runtime_checkable
