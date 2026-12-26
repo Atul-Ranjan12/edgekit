@@ -33,7 +33,17 @@ from .engine import EntryIntent
 from .factors import newey_west_se
 from .metrics import max_drawdown, profit_factor, sharpe
 from .strategy.base import BaseStrategy
-from .validation import deflated_sharpe, permute_ohlc
+from .validation import (
+    deflated_sharpe,
+    expected_max_sharpe,
+    haircut_sharpe,
+    lo_annualisation,
+    min_track_record,
+    optimal_block_length,
+    pbo_cscv,
+    permute_ohlc,
+    stationary_bootstrap,
+)
 
 __all__ = [
     "StrategyError", "load_strategy", "strategy_params", "build", "make_bars", "simulate",
@@ -42,6 +52,8 @@ __all__ = [
     "gate_deflated", "gate_transfer", "verdict", "holdout",
     "entry_profile", "random_twin", "random_batch", "gate_random",
     "regimes", "compare_change", "RULES", "gauntlet_rules",
+    "edge_confidence", "breakeven_cost", "execution_stress", "daily_point", "overfit_matrix",
+    "overfit_probability", "signal_study", "vol_target", "vol_target_report", "ensemble_report", "book_weights",
 ]
 
 WARMUP = 210
@@ -1165,6 +1177,26 @@ def _spearman(a: np.ndarray, b: np.ndarray) -> float | None:
     return float(np.corrcoef(ra, rb)[0, 1])
 
 
+def _repaints(fn, bars: pd.DataFrame, params: dict | None, lines: dict) -> set[str]:
+    """Lines whose value at a bar changes once later bars exist: recompute on history cut short and compare."""
+    n, out = len(bars), set()
+    for f in (0.5, 0.65, 0.8, 0.9, 0.97):
+        k = int(n * f)
+        if k < 60 or k >= n:
+            continue
+        try:
+            part = _indicator_lines(fn, bars.iloc[:k], params)
+        except Exception:  # noqa: BLE001 — a cut too short for the indicator proves nothing either way
+            continue
+        for name, full in lines.items():
+            a, b = part.get(name, np.array([np.nan]))[-1], full[k - 1]
+            both = np.isfinite(a) and np.isfinite(b)
+            same = math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-9) if both else np.isfinite(a) == np.isfinite(b)
+            if not same:
+                out.add(name)
+    return out
+
+
 def indicator(code: str, bars: pd.DataFrame, params: dict | None = None,
               horizons: tuple[int, ...] = (1, 5, 20)) -> dict:
     """Run an indicator, check that it does not repaint, and measure what it says about the next bars.
@@ -1180,21 +1212,7 @@ def indicator(code: str, bars: pd.DataFrame, params: dict | None = None,
     fn = load_indicator(code)
     lines = _indicator_lines(fn, bars, params)
     c, n = bars["close"].to_numpy(float), len(bars)
-    repaints: set[str] = set()
-    for f in (0.5, 0.65, 0.8, 0.9, 0.97):
-        k = int(n * f)
-        if k < 60 or k >= n:
-            continue
-        try:
-            part = _indicator_lines(fn, bars.iloc[:k], params)
-        except Exception:  # noqa: BLE001 — a cut too short for the indicator proves nothing either way
-            continue
-        for name, full in lines.items():
-            a, b = part.get(name, np.array([np.nan]))[-1], full[k - 1]
-            both = np.isfinite(a) and np.isfinite(b)
-            same = math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-9) if both else np.isfinite(a) == np.isfinite(b)
-            if not same:
-                repaints.add(name)
+    repaints = _repaints(fn, bars, params, lines)
     out_lines = []
     for name, a in lines.items():
         ok = np.isfinite(a)
@@ -1236,3 +1254,525 @@ def indicator(code: str, bars: pd.DataFrame, params: dict | None = None,
     title = (fn.__doc__ or "").strip().split("\n")[0][:80] or "Indicator"
     return _clean({"name": title, "params": {**indicator_params(fn), **(params or {})},
                    "lines": out_lines, "repaints": sorted(repaints), "notes": notes, "bars": n})
+
+
+# --------------------------------------------------------------------------- #
+# the quant bench: how sure, how fragile, how overfit, and is there a signal at all
+# --------------------------------------------------------------------------- #
+def _resampled_sharpe(x: np.ndarray, block: float, draws: int, rng, ppy: float) -> np.ndarray:
+    out = []
+    for lo in range(0, draws, 250):                         # in slices, to keep memory small in the browser
+        s = x[stationary_bootstrap(len(x), block, min(250, draws - lo), rng)]
+        sd = s.std(1)
+        out.append(np.where(sd > 0, s.mean(1) / np.where(sd > 0, sd, 1.0), 0.0))
+    return np.concatenate(out) * math.sqrt(ppy)
+
+
+def edge_confidence(daily_r, trade_r=None, n_trials: int = 1, periods_per_year: float = 365.0,
+                    draws: int = 2000, seed: int = 11) -> dict:
+    """How sure can anyone be that this result is not luck? Error bars, not a point estimate.
+
+    - Sharpe and expectancy get a 90% interval from the stationary bootstrap (Politis & Romano 1994)
+      with the block length chosen from the data (Politis & White 2004), so streaks and volatility
+      clusters stay in the resamples.
+    - The annual Sharpe is restated with Lo's (2002) autocorrelation correction (first 20 lags).
+    - The probabilistic Sharpe ratio and the minimum track record length (Bailey & López de Prado 2012)
+      say whether the record is long enough for its Sharpe, skew and fat tails.
+    - With ``n_trials`` configurations tried: the Sharpe luck alone is expected to reach, the deflated
+      Sharpe (Bailey & López de Prado 2014) and the Bonferroni-haircut Sharpe (Harvey & Liu 2015).
+
+    ``daily_r`` is daily marked-to-market P&L in R; ``trade_r`` the per-trade results in time order.
+    """
+    x = np.asarray(daily_r, float)
+    x = x[np.isfinite(x)]
+    n, ppy, n_trials = len(x), float(periods_per_year), max(int(n_trials), 1)
+    if n < 60 or x.std() == 0:
+        return {"status": "fail", "summary": "Fewer than 60 days of results: no interval means anything yet.", "days": n}  # noqa: E501
+    rng = np.random.default_rng(seed)
+    years = n / ppy
+    sr_d = float(x.mean() / x.std())
+    sr = sr_d * math.sqrt(ppy)
+    # dependence lives in the level and in the size of the moves: take the longer of the two block lengths
+    block = max(optimal_block_length(x), optimal_block_length(x ** 2))
+    boot = _resampled_sharpe(x, block, draws, rng, ppy)
+    lo, hi = (float(q) for q in np.quantile(boot, [0.05, 0.95]))
+    p_le0 = float((boot <= 0).mean())
+    sr_lo = sr_d * lo_annualisation(x, ppy, max_lag=20)
+    psr = deflated_sharpe(x, n_trials=1)
+    need = min_track_record(x)
+    bar = expected_max_sharpe(n_trials, years)
+    dsr = deflated_sharpe(x, n_trials=n_trials)
+    cut = haircut_sharpe(sr, years, n_trials)
+    out = {
+        "days": n, "years": years, "sharpe": sr, "sharpe_90pct_interval": [lo, hi], "mean_block_days": block,
+        "chance_sharpe_is_not_positive": p_le0, "sharpe_autocorrelation_adjusted": sr_lo,
+        "probabilistic_sharpe": psr,
+        "min_track_record_days": None if not math.isfinite(need) else need,
+        "track_record_long_enough": bool(math.isfinite(need) and n >= need),
+        "configurations_tried": n_trials, "sharpe_luck_alone_reaches": bar, "deflated_sharpe": dsr,
+        "haircut_sharpe": cut,
+    }
+    t = np.asarray(trade_r if trade_r is not None else [], float)
+    t = t[np.isfinite(t)]
+    if len(t) >= 20:
+        tb = max(optimal_block_length(t), 1.0)
+        means = np.concatenate([t[stationary_bootstrap(len(t), tb, min(250, draws - k), rng)].mean(1)
+                                for k in range(0, draws, 250)])
+        e_lo, e_hi = (float(q) for q in np.quantile(means, [0.05, 0.95]))
+        out.update(trades=int(len(t)), expectancy_r=float(t.mean()), expectancy_90pct_interval=[e_lo, e_hi],
+                   t_stat=float(t.mean() / (t.std(ddof=1) / math.sqrt(len(t)))) if t.std() > 0 else 0.0)
+    st = "fail" if lo <= 0 else "warn" if dsr < 0.95 or not out["track_record_long_enough"] else "pass"
+    out["status"] = st
+    out["summary"] = (
+        f"Sharpe {sr:.2f} a year, 90% interval {lo:.2f} to {hi:.2f} over {years:.1f} years"
+        + (f"; after {n_trials} configurations tried, luck alone reaches about {bar:.2f} and the haircut Sharpe is {cut:.2f}"  # noqa: E501
+           if n_trials > 1 else "")
+        + (". The interval includes zero: this cannot be told apart from no edge." if st == "fail"
+           else ". Positive, but not yet beyond what the search and the record length could produce by luck." if st == "warn"  # noqa: E501
+           else ". The interval stays above zero and the record is long enough for it."))
+    return _clean(out)
+
+
+def breakeven_cost(trades: list[dict], cost: CostModel | None = None, years: float | None = None) -> dict:
+    """How much trading cost the edge can absorb before it is gone.
+
+    Costs do not change which trades are taken, so net profit is linear in cost and the answer is
+    exact: gross profit divided by what was paid. Reported two ways: the multiple of the whole
+    cost model at which total profit is zero, and the round-trip cost in basis points that does
+    the same with financing left as it is. Following Novy-Marx & Velikov (2016), a strategy that
+    turns over fast needs a wide margin here; under 2x is fragile.
+    """
+    cost = cost or CostModel()
+    if len(trades) < 10:
+        return {"status": "fail", "summary": "Fewer than 10 trades: nothing to measure.", "trades": len(trades)}
+    g = np.array([t["gross"] for t in trades], float)
+    c = np.array([t["cost"] for t in trades], float)
+    per_bp = np.array([t["entry"] / t["stop_dist"] for t in trades], float) * 1e-4   # R charged per bp of round-trip cost  # noqa: E501
+    spread = per_bp * cost.spread_rt * 1e4
+    gross, paid, fin = float(g.sum()), float(c.sum()), float((c - spread).sum())
+    mult = gross / paid if paid > 0 else math.inf
+    be_bps = (gross - fin) / float(per_bp.sum()) if per_bp.sum() > 0 else math.inf
+    now = cost.spread_rt * 1e4
+    st = "fail" if gross <= 0 or mult < 2 else "warn" if mult < 3 else "pass"
+    out = {
+        "trades": len(trades), "gross_r": gross, "cost_paid_r": paid, "net_r": gross - paid,
+        "cost_share_of_gross": paid / gross if gross > 0 else None,
+        "gross_per_trade_r": float(g.mean()), "cost_per_trade_r": float(c.mean()),
+        "breakeven_cost_multiple": None if not math.isfinite(mult) else mult,
+        "round_trip_bps_now": now, "breakeven_round_trip_bps": None if not math.isfinite(be_bps) else max(be_bps, 0.0),
+        "trades_per_year": len(trades) / years if years else None, "status": st,
+    }
+    out["summary"] = ("Before costs the trades lose money: there is no edge for costs to remove." if gross <= 0 else
+                      f"Costs take {paid / gross:.0%} of the gross profit. The edge is gone at {mult:.1f}x today's costs, "  # noqa: E501
+                      f"or at about {max(be_bps, 0):.0f} bps a round trip against {now:.0f} now."
+                      + (" That margin is thin: one bad assumption about spread or slippage removes it." if st != "pass" else ""))  # noqa: E501
+    return _clean(out)
+
+
+class _LateEntry(BaseStrategy):
+    """The same strategy entering one bar late: whatever would have filled on bar i-1 is bought at the open of bar i."""
+
+    def __init__(self, inner: BaseStrategy, bars: pd.DataFrame):
+        self.inner = inner
+        self.o, self.h, self.l = (bars[k].to_numpy(float) for k in ("open", "high", "low"))
+
+    def prepare(self, bars):
+        return self.inner.prepare(bars)
+
+    def entry(self, bars, P, i):
+        if i < 1:
+            return None
+        it = self.inner.entry(bars, P, i - 1)
+        if it is None or it.direction == 0 or _fill(it, self.o[i - 1], self.h[i - 1], self.l[i - 1]) is None:
+            return None
+        return EntryIntent(it.direction, self.o[i], it.stop_dist)
+
+    def exit(self, bars, P, pos, i):
+        return self.inner.exit(bars, P, pos, i)
+
+
+def _windows(mkt: np.ndarray, span: int, k: int, worst: bool) -> list[int]:
+    """Start days of the k most extreme non-overlapping ``span``-day market moves."""
+    if len(mkt) < span * 2:
+        return []
+    roll = np.convolve(mkt, np.ones(span), "valid")
+    order, picked = np.argsort(roll if worst else -roll), []
+    for s in order:
+        if all(abs(int(s) - q) >= span for q in picked):
+            picked.append(int(s))
+        if len(picked) == k:
+            break
+    return picked
+
+
+def execution_stress(code: str, bars: pd.DataFrame, params: dict | None = None, cost: CostModel | None = None,
+                     warmup: int = WARMUP, draws: int = 1000, seed: int = 11) -> dict:
+    """Three ways a live account differs from a backtest, applied to the strategy.
+
+    1. Late entry: every entry is taken one bar later, at that bar's open, with the same stop
+       distance. A swing system should barely notice; an edge that vanishes was living in the
+       fill, or in a look at the bar it traded on.
+    2. Missed trades: each trade is skipped independently with probability 10%, 20% and 30%
+       (``draws`` times each). Reported: the 5th-percentile total and the share of runs still in profit.
+    3. Hard markets: the three sharpest 30-day falls and the three sharpest 30-day rallies of the
+       market in the test period, and what the strategy made in each. Momentum-style rules are
+       known to lose in the rebound after a fall (Daniel & Moskowitz 2016).
+    """
+    cls = load_strategy(code)
+    base = simulate(bars, build(cls, params), cost, warmup)
+    r = np.array([t["r"] for t in base["trades"]], float)
+    if len(r) < 20:
+        return _clean({"status": "fail", "summary": f"Only {len(r)} trades: too few to stress.", "trades": len(r)})
+    late = simulate(bars, _LateEntry(build(cls, params), bars), cost, warmup)
+    rl = np.array([t["r"] for t in late["trades"]], float)
+    ev, ev_l = float(r.mean()), float(rl.mean()) if len(rl) else 0.0
+    kept = ev_l / ev if ev > 0 else None
+    rng = np.random.default_rng(seed)
+    skips = []
+    for s in (0.1, 0.2, 0.3):
+        tot = ((rng.random((draws, len(r))) >= s) * r).sum(1)
+        skips.append({"skipped_share": s, "total_r_5th_percentile": float(np.quantile(tot, 0.05)),
+                      "total_r_median": float(np.median(tot)), "share_of_runs_profitable": float((tot > 0).mean())})
+    daily, mkt = _daily(base, bars)
+    d, m, days = daily.to_numpy(float), mkt.to_numpy(float), daily.index
+    span = 30
+
+    def rows(worst):
+        return [{"from": str(days[s].date()), "to": str(days[s + span - 1].date()),
+                 "market_move_pct": float((math.exp(m[s:s + span].sum()) - 1) * 100),
+                 "strategy_r": float(d[s:s + span].sum())} for s in sorted(_windows(m, span, 3, worst))]
+    falls, rallies = rows(True), rows(False)
+    fragile = skips[1]["share_of_runs_profitable"] < 0.95
+    st = ("fail" if ev <= 0 or ev_l <= 0 else "warn" if (kept is not None and kept < 0.5) or fragile else "pass")
+    out = {
+        "trades": int(len(r)),
+        "late_entry": {"expectancy_r_as_tested": ev, "expectancy_r_one_bar_late": ev_l, "trades_one_bar_late": int(len(rl)),  # noqa: E501
+                       "share_of_expectancy_kept": kept, "total_r_as_tested": float(r.sum()), "total_r_one_bar_late": float(rl.sum())},  # noqa: E501
+        "missed_trades": skips, "sharpest_30_day_falls": falls, "sharpest_30_day_rallies": rallies,
+        "lost_in_falls": int(sum(x["strategy_r"] < 0 for x in falls)), "lost_in_rallies": int(sum(x["strategy_r"] < 0 for x in rallies)),  # noqa: E501
+        "status": st,
+    }
+    out["summary"] = (
+        ("There is no profit to stress. " if ev <= 0 else
+         f"Entering one bar late keeps {kept:.0%} of the expectancy ({ev:+.3f}R to {ev_l:+.3f}R). ")
+        + f"Skipping 20% of trades at random leaves {skips[1]['share_of_runs_profitable']:.0%} of runs in profit. "
+        + (f"It lost money in {out['lost_in_falls']} of {len(falls)} sharp falls and {out['lost_in_rallies']} of {len(rallies)} sharp rallies."  # noqa: E501
+           if falls or rallies else ""))
+    return _clean(out)
+
+
+def daily_point(code: str, bars: pd.DataFrame, params: dict, cost: CostModel | None = None,
+                warmup: int = WARMUP) -> dict:
+    """One configuration's daily P&L in R, for the overfitting matrix. A crash counts as a flat line."""
+    try:
+        sim = simulate(bars, build(load_strategy(code), params), cost, warmup)
+        s = summarize(sim, bars)
+        daily, _ = _daily(sim, bars)
+        return _clean({"params": params, "daily": daily.round(5).to_numpy(), "sharpe": s["sharpe"], "ev": s["ev_r"],
+                       "total": s["total_r"], "n": s["n"]})
+    except Exception as e:  # noqa: BLE001
+        return {"params": params, "daily": [], "sharpe": 0.0, "ev": 0.0, "total": 0.0, "n": 0,
+                "error": f"{type(e).__name__}: {e}"}
+
+
+def overfit_matrix(columns: list[list[float]], periods_per_year: float = 365.0) -> dict:
+    """Probability of backtest overfitting (CSCV) for a set of configurations tried on the same days.
+
+    Each column is one configuration's daily P&L. History is cut into blocks; for every way of
+    calling half of them in-sample, the configuration with the best in-sample Sharpe is looked up
+    out of sample. PBO is how often it lands in the bottom half there (Bailey, Borwein, López de
+    Prado & Zhu 2017). Read it with the second number: how often the in-sample winner LOSES out of
+    sample. A flat, profitable plateau gives PBO near 50% (picking among equals is a coin toss) with
+    almost no out-of-sample losses, and that is fine. Noise gives PBO near 50% with losses near 50%.
+    """
+    cols = [np.asarray(c, float) for c in columns if len(c)]
+    cols = [c for c in cols if c.std() > 0]
+    T = min((len(c) for c in cols), default=0)
+    if len(cols) < 4 or T < 120:
+        return {"status": "skip", "summary": "This needs at least 4 configurations that trade and 120 days of results.",
+                "configs": len(cols), "days": T}
+    M = np.column_stack([c[-T:] for c in cols])
+    S = 16 if T >= 800 else 12 if T >= 480 else 8
+    o = pbo_cscv(M, S)
+    ann = math.sqrt(periods_per_year)
+    pbo, loss = o["pbo"], o["prob_oos_loss"]
+    st = "fail" if loss >= 0.3 else "warn" if pbo >= 0.5 or loss >= 0.15 else "pass"
+    out = {"configs": o["configs"], "days": T, "blocks": S, "splits": o["splits"], "pbo": pbo,
+           "chance_the_in_sample_winner_loses_out_of_sample": loss,
+           "winner_sharpe_in_sample": o["is_sharpe"] * ann, "winner_sharpe_out_of_sample": o["oos_sharpe"] * ann,
+           "median_logit": o["median_logit"], "status": st}
+    out["summary"] = (
+        f"Across {o['splits']} ways of splitting {T} days, the configuration that looked best in-sample finished in the "  # noqa: E501
+        f"bottom half out of sample {pbo:.0%} of the time and lost money {loss:.0%} of the time "
+        f"(Sharpe {out['winner_sharpe_in_sample']:.2f} in, {out['winner_sharpe_out_of_sample']:.2f} out). "
+        + ("Choosing the best setting here is fitting noise." if st == "fail" else
+           "The settings are close to interchangeable: the family holds up, but picking the best one adds nothing. Use the "  # noqa: E501
+           "middle of the range." if st == "warn" and loss < 0.15 else
+           "Some of what the best setting shows is selection, not edge." if st == "warn" else
+           "The in-sample winner keeps winning out of sample."))
+    return _clean(out)
+
+
+def overfit_probability(code: str, bars: pd.DataFrame, grid: list[dict], params: dict | None = None,
+                        cost: CostModel | None = None, warmup: int = WARMUP) -> dict:
+    """Backtest every parameter set in ``grid`` and run :func:`overfit_matrix` on their daily results."""
+    pts = [daily_point(code, bars, {**(params or {}), **g}, cost, warmup) for g in grid]
+    out = overfit_matrix([p["daily"] for p in pts], _ppy(_daily_index(bars, warmup)))
+    out["points"] = [{k: p.get(k) for k in ("params", "sharpe", "ev", "total", "n", "error") if k in p} for p in pts]
+    return _clean(out)
+
+
+def _daily_index(bars: pd.DataFrame, warmup: int) -> pd.Series:
+    idx = bars.index[min(warmup, len(bars)):]
+    return pd.Series(0.0, index=idx).groupby(idx.normalize()).last()
+
+
+def _rank(a: np.ndarray) -> np.ndarray:
+    return pd.Series(a).rank().to_numpy()
+
+
+def _corr(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.corrcoef(a, b)[0, 1]) if a.std() > 0 and b.std() > 0 else 0.0
+
+
+def signal_study(code: str, bars: pd.DataFrame, params: dict | None = None, horizons: tuple[int, ...] = (1, 5, 20),
+                 cost: CostModel | None = None) -> dict:
+    """Does a feature say anything about what comes next? Measured before any strategy is built on it.
+
+    ``code`` is an indicator file (``def indicator(bars, ...)``). For each line off the price scale and each
+    horizon h, the information coefficient is the Spearman rank correlation between the value at a bar's
+    close and the return from the NEXT bar's open to the open h bars after that, on samples h bars apart
+    so that no two forward returns overlap. Reported with its t-statistic, its sign in each quarter of
+    the history, the forward return by fifth of the signal, the gap between the top and bottom fifth
+    against the round-trip cost, and the IC left after the signal's link to trailing volatility is
+    removed (most "new" features are volatility in disguise). Lines that repaint are refused.
+    """
+    cost = cost or CostModel()
+    fn = load_indicator(code)
+    lines = _indicator_lines(fn, bars, params)
+    repaints = _repaints(fn, bars, params, lines)
+    o, c, n = bars["open"].to_numpy(float), bars["close"].to_numpy(float), len(bars)
+    ret = np.diff(np.log(c), prepend=np.log(c[0]))
+    vol = pd.Series(ret).rolling(20).std().to_numpy()                 # trailing, includes the signal bar only
+    out_lines, best = [], 0.0
+    for name, a in lines.items():
+        ok = np.isfinite(a)
+        if name in repaints:
+            out_lines.append({"name": name, "repaints": True})
+            continue
+        if not ok.any() or np.nanstd(a) == 0:
+            continue
+        if ok.mean() >= 0.3 and np.median(np.abs(a[ok] / c[ok] - 1)) <= 0.3:
+            out_lines.append({"name": name, "on_price_scale": True,
+                              "note": "A level, not a signal. Study its distance from price instead."})
+            continue
+        rows = []
+        for h in horizons:
+            fwd = np.full(n, np.nan)
+            if n > h + 1:
+                fwd[:n - h - 1] = np.log(o[h + 1:] / o[1:n - h])
+            keep = np.zeros(n, bool)
+            keep[WARMUP::h] = True
+            m = keep & np.isfinite(a) & np.isfinite(fwd) & np.isfinite(vol)
+            k = int(m.sum())
+            if k < 100:
+                rows.append({"horizon_bars": h, "samples": k, "note": "Fewer than 100 non-overlapping samples."})
+                continue
+            ra, rf, rv = _rank(a[m]), _rank(fwd[m]), _rank(vol[m])
+            ic, xz, yz = _corr(ra, rf), _corr(ra, rv), _corr(rf, rv)
+            t = ic * math.sqrt((k - 2) / max(1 - ic * ic, 1e-12))
+            den = math.sqrt(max((1 - xz * xz) * (1 - yz * yz), 1e-12))
+            parts = [(_corr(x, y) if len(x) >= 25 else 0.0)
+                     for x, y in zip(np.array_split(ra, 4), np.array_split(rf, 4), strict=True)]
+            q = pd.qcut(pd.Series(ra).rank(method="first"), 5, labels=False).to_numpy()
+            fifths = [float(fwd[m][q == j].mean() * 1e4) for j in range(5)]
+            step = np.sign(np.diff(fifths))
+            rows.append({
+                "horizon_bars": h, "samples": k, "ic": ic, "t": t, "ic_after_removing_volatility": (ic - xz * yz) / den,
+                "ic_by_quarter_of_history": parts, "quarters_with_the_same_sign": int(sum(np.sign(x) == np.sign(ic) for x in parts)),  # noqa: E501
+                "forward_return_bps_by_fifth_low_to_high": fifths, "monotonic": bool(abs(step.sum()) == 4),
+                "top_minus_bottom_fifth_bps": fifths[4] - fifths[0], "round_trip_cost_bps": cost.spread_rt * 1e4,
+            })
+            best = max(best, abs(t) if sum(np.sign(x) == np.sign(ic) for x in parts) >= 3 else min(abs(t), 1.99))
+        sa = a[ok]
+        out_lines.append({"name": name, "repaints": False, "signal_autocorrelation": _corr(sa[1:], sa[:-1]) if len(sa) > 2 else None,  # noqa: E501
+                          "horizons": rows})
+    studied = [x for x in out_lines if x.get("horizons")]
+    st = "fail" if repaints and not studied else "skip" if not studied else "pass" if best >= 3 else "warn" if best >= 2 else "fail"  # noqa: E501
+    summary = ("It repaints: " + ", ".join(sorted(repaints)) + ". A value that changes after the fact cannot be studied or traded."  # noqa: E501
+               if repaints and not studied else
+               "There is no line off the price scale to study." if not studied else
+               f"Strongest |t| is {best:.1f}. " + (
+                   "That clears the t of 3 a searched-for signal needs (Harvey, Liu & Zhu 2016) and holds its sign through "  # noqa: E501
+                   "the history. It is a reason to build and test a rule, not a result." if st == "pass" else
+                   "Above 2 but under 3: with several horizons tried, that is what chance produces. Treat it as weak." if st == "warn" else  # noqa: E501
+                   "Nothing here that chance does not explain, or the sign flips between parts of the history."))
+    title = (fn.__doc__ or "").strip().split("\n")[0][:80] or "Indicator"
+    return _clean({"name": title, "bars": n, "lines": out_lines, "repaints": sorted(repaints), "status": st, "summary": summary,  # noqa: E501
+                   "reading": "IC is measured in-sample and before costs. A single-market IC of a few hundredths is what real "  # noqa: E501
+                              "signals look like; a large one usually means a leak. Compare the top-minus-bottom gap with the "  # noqa: E501
+                              "round-trip cost before building anything."})
+
+
+# --------------------------------------------------------------------------- #
+# raising Sharpe honestly: ensembles, risk-weighted books, volatility targeting
+# --------------------------------------------------------------------------- #
+def _sr(x: np.ndarray, ppy: float) -> float:
+    x = np.asarray(x, float)
+    return float(x.mean() / x.std() * math.sqrt(ppy)) if len(x) > 2 and x.std() > 0 else 0.0
+
+
+def _dd(x: np.ndarray) -> float:
+    return float(max_drawdown(np.concatenate([[0.0], np.cumsum(x)]))) if len(x) else 0.0
+
+
+def _matrix(columns: list[list[float]]) -> np.ndarray:
+    """Daily P&L columns cut to the days they all share (the most recent ones)."""
+    cols = [np.nan_to_num(np.asarray(c, float)) for c in columns]
+    T = min((len(c) for c in cols), default=0)
+    return np.column_stack([c[-T:] for c in cols]) if cols and T else np.zeros((0, 0))
+
+
+def vol_target(daily_r, span: int = 30, cap: float = 2.0, burn: int = 60) -> np.ndarray:
+    """Scale each day's result by target volatility over recent volatility, using only the past.
+
+    Recent volatility is an exponentially weighted standard deviation of the results up to
+    YESTERDAY; the target is the average of that estimate over all earlier days, so the average
+    leverage stays near 1 and nothing from the future enters. The scale is capped at ``cap`` and
+    is 1 for the first ``burn`` days. Sizing down when a strategy's own results get wild cuts the
+    worst days; whether it raises Sharpe depends on the asset (Harvey et al. 2018) and in-sample
+    gains often rest on look-ahead in the scaling (Cederburg et al. 2020), which this avoids.
+    """
+    x = np.nan_to_num(np.asarray(daily_r, float))
+    vol = pd.Series(x).ewm(span=span, min_periods=max(span // 2, 5)).std().shift(1)
+    scale = (vol.expanding(burn).mean().shift(1) / vol).clip(upper=cap).to_numpy()
+    return x * np.where(np.isfinite(scale), scale, 1.0)
+
+
+def vol_target_report(daily_r, periods_per_year: float = 365.0, span: int = 30, cap: float = 2.0) -> dict:
+    """Before and after volatility targeting: Sharpe, worst drop, worst day, and the fair comparison."""
+    x = np.nan_to_num(np.asarray(daily_r, float))
+    if len(x) < 250 or x.std() == 0:
+        return {"status": "skip", "summary": "Volatility targeting needs about 250 days of results to judge."}
+    y = vol_target(x, span, cap)
+    lev = float(np.abs(y).sum() / max(np.abs(x).sum(), 1e-12))
+    a, b = x[60:], y[60:] / max(lev, 1e-9)                         # same average size, so only the timing differs
+    out = {"days": len(x), "sharpe_before": _sr(a, periods_per_year), "sharpe_after": _sr(b, periods_per_year),
+           "max_drawdown_r_before": _dd(a), "max_drawdown_r_after_same_size": _dd(b),
+           "worst_day_r_before": float(a.min()), "worst_day_r_after_same_size": float(b.min()),
+           "average_scale": lev, "span_days": span, "scale_cap": cap}
+    ds, dd = out["sharpe_after"] - out["sharpe_before"], 1 - out["max_drawdown_r_after_same_size"] / max(out["max_drawdown_r_before"], 1e-9)  # noqa: E501
+    st = "pass" if ds > 0.1 and dd > 0 else "warn" if dd > 0.05 or ds > 0 else "fail"
+    out["status"] = st
+    out["summary"] = (f"At the same average size, sizing by recent volatility moves the Sharpe from {out['sharpe_before']:.2f} to "  # noqa: E501
+                      f"{out['sharpe_after']:.2f} and the worst drop from {out['max_drawdown_r_before']:.1f}R to "
+                      f"{out['max_drawdown_r_after_same_size']:.1f}R. "
+                      + ("Worth using." if st == "pass" else "It is risk control here, not extra return." if st == "warn"  # noqa: E501
+                         else "It does not help this strategy: its stops already size by volatility."))
+    return _clean(out)
+
+
+def ensemble_report(columns: list[list[float]], labels: list[str] | None = None, periods_per_year: float = 365.0,
+                    folds: int = 4) -> dict:
+    """Trade every sensible setting at once, or pick the best one? Answered out of sample.
+
+    Each column is one parameter set's daily P&L in R. From 40% of the history onwards, in ``folds``
+    steps: (a) the setting with the best Sharpe on everything before is traded on the next stretch,
+    (b) all settings are traded together at equal risk. The stretches are joined into two
+    out-of-sample records. Also reported: the best setting chosen with hindsight over the whole
+    history, which is the number a sweep tempts you to quote, and the typical single setting.
+    """
+    M = _matrix(columns)
+    T, N = M.shape if M.size else (0, 0)
+    if N < 3 or T < 300:
+        return {"status": "skip", "summary": "An ensemble needs at least 3 settings and 300 days of results.", "settings": N, "days": T}  # noqa: E501
+    labels = labels or [str(i + 1) for i in range(N)]
+    ppy, first = periods_per_year, int(T * 0.4)
+    cuts = np.linspace(first, T, folds + 1).astype(int)
+    pick, chosen = [], []
+    for a, b in zip(cuts[:-1], cuts[1:], strict=True):
+        sd = M[:a].std(0)
+        k = int(np.argmax(np.where(sd > 0, M[:a].mean(0) / np.where(sd > 0, sd, 1.0), -9.0)))
+        chosen.append(labels[k])
+        pick.append(M[a:b, k])
+    pick, ens = np.concatenate(pick), M[first:].mean(1)
+    singles = np.array([_sr(M[first:, j], ppy) for j in range(N)])
+    full = np.array([_sr(M[:, j], ppy) for j in range(N)])
+    off = np.corrcoef(M.T)[np.triu_indices(N, 1)] if N > 1 else np.array([1.0])
+    out = {
+        "settings": N, "days_out_of_sample": int(T - first), "average_correlation_between_settings": float(np.nanmean(off)),  # noqa: E501
+        "sharpe_out_of_sample": {"ensemble_of_all": _sr(ens, ppy), "best_picked_on_the_past": _sr(pick, ppy),
+                                 "median_single_setting": float(np.median(singles)), "worst_single_setting": float(singles.min())},  # noqa: E501
+        "best_setting_with_hindsight": {"setting": labels[int(np.argmax(full))], "sharpe_whole_history": float(full.max())},  # noqa: E501
+        "max_drawdown_r_out_of_sample": {"ensemble_of_all": _dd(ens), "best_picked_on_the_past": _dd(pick)},
+        "settings_picked_each_fold": chosen,
+    }
+    e, b = out["sharpe_out_of_sample"]["ensemble_of_all"], out["sharpe_out_of_sample"]["best_picked_on_the_past"]
+    st = "fail" if e <= 0 else "pass" if e >= b - 0.05 else "warn"
+    out["status"] = st
+    out["summary"] = (f"Out of sample the ensemble of all {N} settings has Sharpe {e:.2f}; picking the best setting on past data "  # noqa: E501
+                      f"and trading it forward has {b:.2f}; the typical single setting {np.median(singles):.2f}. "
+                      + ("Neither makes money out of sample." if st == "fail" else
+                         "Trade the ensemble: it needs no choice, so there is nothing to overfit." if st == "pass" else
+                         "Picking did better here, but it changes its mind between folds; check the picks are neighbours."))  # noqa: E501
+    return _clean(out)
+
+
+def book_weights(columns: list[list[float]], labels: list[str] | None = None, periods_per_year: float = 365.0) -> dict:
+    """How to weight the legs of a book, judged on the half of history the weights never saw.
+
+    Each column is one leg's daily P&L in R. Three schemes are fitted on the first half and traded
+    on the second: equal risk (every leg the same), risk parity (each leg sized by one over its
+    volatility, so each contributes the same risk) and maximum Sharpe (mean-variance on first-half
+    means and covariances). Optimised weights usually lose to the simple ones out of sample because
+    means are estimated too poorly (DeMiguel, Garlappi & Uppal 2009). The diversification arithmetic
+    is reported too: N legs of Sharpe S and average correlation ρ combine to S·√(N/(1+(N−1)ρ)).
+    Also: what each leg adds, as the change in the book's Sharpe when it is left out.
+    """
+    M = _matrix(columns)
+    T, N = M.shape if M.size else (0, 0)
+    if N < 2 or T < 200:
+        return {"status": "skip", "summary": "A book needs at least 2 legs sharing 200 days of results.", "legs": N, "days": T}  # noqa: E501
+    labels = labels or [str(i + 1) for i in range(N)]
+    ppy, h = periods_per_year, T // 2
+    A, B = M[:h], M[h:]
+    sd = np.where(A.std(0) > 0, A.std(0), np.nan)
+    eq = np.ones(N) / N
+    rp = np.nan_to_num(1 / sd)
+    rp = rp / rp.sum() if rp.sum() > 0 else eq
+    try:
+        ms = np.linalg.solve(np.cov(A.T) + 1e-9 * np.eye(N), A.mean(0))
+        ms = ms / np.abs(ms).sum() if np.abs(ms).sum() > 0 else eq
+    except np.linalg.LinAlgError:
+        ms = eq
+    C = np.corrcoef(M.T)
+    off = C[np.triu_indices(N, 1)]
+    rho = float(np.nanmean(off))
+    legs_sr = np.array([_sr(M[:, j], ppy) for j in range(N)])
+    whole = _sr(M @ rp, ppy)
+    schemes = {"equal_risk": eq, "risk_parity": rp, "max_sharpe": ms}
+    rows = {k: {"sharpe_first_half": _sr(A @ w, ppy), "sharpe_second_half_unseen": _sr(B @ w, ppy),
+                "max_drawdown_second_half": _dd(B @ w / max(np.abs(w).sum(), 1e-12) * N)} for k, w in schemes.items()}
+    adds = [whole - _sr(np.delete(M, j, 1) @ (np.delete(rp, j) / max(np.delete(rp, j).sum(), 1e-12)), ppy) if N > 2 else None  # noqa: E501
+            for j in range(N)]
+    mean_s = float(legs_sr.mean())
+    out = {
+        "legs": [{"leg": labels[j], "sharpe": float(legs_sr[j]), "risk_parity_weight": float(rp[j]),
+                  "risk_multiplier": float(rp[j] * N), "sharpe_added_to_the_book": adds[j]} for j in range(N)],
+        "days": T, "average_correlation": rho, "average_leg_sharpe": mean_s,
+        "sharpe_the_arithmetic_predicts": mean_s * math.sqrt(N / max(1 + (N - 1) * rho, 1e-9)),
+        "book_sharpe_risk_parity_whole_history": whole, "schemes": rows,
+    }
+    best = max(rows, key=lambda k: rows[k]["sharpe_second_half_unseen"])
+    drag = [labels[j] for j in range(N) if adds[j] is not None and adds[j] < -0.05]
+    st = "fail" if whole <= 0 else "warn" if rho > 0.6 or whole < legs_sr.max() else "pass"
+    out["status"] = st
+    out["summary"] = (
+        f"{N} legs with an average Sharpe of {mean_s:.2f} and average correlation {rho:.2f} combine to {whole:.2f} at risk parity. "  # noqa: E501
+        f"On the unseen second half: equal risk {rows['equal_risk']['sharpe_second_half_unseen']:.2f}, risk parity "
+        f"{rows['risk_parity']['sharpe_second_half_unseen']:.2f}, optimised {rows['max_sharpe']['sharpe_second_half_unseen']:.2f}. "  # noqa: E501
+        + ("The optimised weights won this time; they rarely repeat, so prefer risk parity unless it wins by a wide margin. "  # noqa: E501
+           if best == "max_sharpe" else "Simple weights held up at least as well as optimised ones. ")
+        + (f"Legs that lower the book's Sharpe: {', '.join(drag)}. " if drag else "")
+        + ("The legs are mostly the same bet: more of them will not smooth the book much." if rho > 0.6 else ""))
+    return _clean(out)

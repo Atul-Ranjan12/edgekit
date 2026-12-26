@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "edgekit"
-version = "0.3.2"
+version = "0.3.3"
 description = "A systematic-trading research toolkit: load, backtest, and prove-or-kill an edge, then ship it to a live bot."
 readme = "README.md"
 requires-python = ">=3.10"

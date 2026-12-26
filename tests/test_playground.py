@@ -382,3 +382,154 @@ def test_a_crash_on_shuffled_data_is_not_scored_as_a_loss():
     g = pg.gate_permutation(5.0, [])
     assert g["status"] == "fail"
     json.dumps(g, allow_nan=False)
+
+
+# ---- the quant bench ----------------------------------------------------------
+COST = ek.costs.CostModel(0.0006, 0.0)
+MOMENTUM = HEAD + '''
+def indicator(bars, n=20):
+    """Momentum"""
+    c = bars["close"].to_numpy(float)
+    out = np.full(len(c), np.nan)
+    out[n:] = c[n:] / c[:-n] - 1
+    return {"mom": out, "ma": pd.Series(c).rolling(n).mean().to_numpy()}
+'''
+GRID = [{"n": n, "stop": s} for n in (10, 20, 30, 40, 60) for s in (1.5, 2.0, 3.0)]
+
+
+def _daily(bt):
+    return np.diff(np.array(bt["equity"]["r"]), prepend=0.0)
+
+
+def test_confidence_flags_noise_and_passes_a_planted_edge():
+    edge = pg.backtest(TREND, market(6000, 1, trend=0.35), cost=COST)
+    noise = pg.backtest(TREND, market(6000, 2, trend=0.0), cost=COST)
+    good = pg.edge_confidence(_daily(edge), [t["r"] for t in edge["trades"]], n_trials=12)
+    bad = pg.edge_confidence(_daily(noise), [t["r"] for t in noise["trades"]], n_trials=12)
+    assert good["status"] == "pass" and good["sharpe_90pct_interval"][0] > 0 and good["expectancy_90pct_interval"][0] > 0  # noqa: E501
+    assert bad["status"] == "fail" and bad["sharpe_90pct_interval"][0] < 0 < bad["sharpe_90pct_interval"][1]
+    assert bad["haircut_sharpe"] == 0 and bad["deflated_sharpe"] < 0.5 and bad["sharpe_luck_alone_reaches"] > 0.5
+    assert good == pg.edge_confidence(_daily(edge), [t["r"] for t in edge["trades"]], n_trials=12)   # seeded
+    json.dumps(good, allow_nan=False)
+    assert pg.edge_confidence([0.1] * 20)["status"] == "fail"
+
+
+def test_more_trials_raise_the_bar():
+    d = _daily(pg.backtest(TREND, market(6000, 1, trend=0.08), cost=COST))
+    one, many = pg.edge_confidence(d, n_trials=1), pg.edge_confidence(d, n_trials=500)
+    assert many["deflated_sharpe"] < one["deflated_sharpe"] and many["haircut_sharpe"] <= one["haircut_sharpe"]
+    assert many["sharpe_luck_alone_reaches"] > one["sharpe_luck_alone_reaches"] == 0
+
+
+def test_overfit_probability_flags_noise_not_a_planted_edge():
+    noise = pg.overfit_probability(TREND, market(6000, 2, trend=0.0), GRID, cost=COST)
+    edge = pg.overfit_probability(TREND, market(6000, 1, trend=0.35), GRID, cost=COST)
+    assert noise["status"] == "fail" and noise["chance_the_in_sample_winner_loses_out_of_sample"] > 0.3
+    assert edge["status"] != "fail" and edge["chance_the_in_sample_winner_loses_out_of_sample"] < 0.05
+    assert len(edge["points"]) == len(GRID)
+    json.dumps(noise, allow_nan=False)
+
+
+def test_overfit_matrix_separates_noise_one_real_column_and_a_plateau():
+    rng = np.random.default_rng(0)
+    M = rng.normal(0, 1, (2000, 20))
+    noise = pg.overfit_matrix(M.T.tolist())
+    assert noise["status"] == "fail" and 0.2 < noise["pbo"] < 0.8
+    one = M.copy()
+    one[:, 3] += 0.15
+    assert pg.overfit_matrix(one.T.tolist())["status"] == "pass"
+    plateau = pg.overfit_matrix((M + 0.15).T.tolist())          # every setting carries the same edge
+    assert plateau["status"] != "fail" and plateau["chance_the_in_sample_winner_loses_out_of_sample"] < 0.05
+    assert plateau["pbo"] > 0.25                                 # the rank is a coin toss, yet nothing is lost
+    assert pg.overfit_matrix(M[:, :2].T.tolist())["status"] == "skip"
+
+
+def test_breakeven_cost_is_exact():
+    bars = market(6000, 1, trend=0.12)
+    bt = pg.backtest(TREND, bars, cost=COST)
+    be = pg.breakeven_cost(bt["trades"], COST, bt["stats"]["years"])
+    assert be["breakeven_cost_multiple"] > 1 and abs(be["net_r"] - bt["stats"]["total_r"]) < 1e-6
+    at = pg.backtest(TREND, bars, cost=COST.scaled(be["breakeven_cost_multiple"]))
+    assert abs(at["stats"]["total_r"]) < 1e-6 * max(1.0, be["gross_r"])               # profit is zero exactly there
+    flat = pg.backtest(TREND, bars, cost=ek.costs.CostModel(be["breakeven_round_trip_bps"] / 1e4, 0.0))
+    assert abs(flat["stats"]["total_r"]) < 1e-6 * max(1.0, be["gross_r"])
+    dead = pg.breakeven_cost(pg.backtest(TREND, market(6000, 2), cost=COST)["trades"], COST)
+    assert dead["status"] == "fail"
+
+
+def test_execution_stress_survives_a_real_trend_and_catches_a_fill_dependent_edge():
+    ok = pg.execution_stress(TREND, market(6000, 1, trend=0.35), cost=COST)
+    assert ok["status"] == "pass" and ok["late_entry"]["share_of_expectancy_kept"] > 0.7
+    assert len(ok["missed_trades"]) == 3 and len(ok["sharpest_30_day_falls"]) == 3
+    peek = pg.execution_stress(CHEATS["buys the open knowing the close"], market(3000, 3), cost=COST)
+    assert peek["late_entry"]["expectancy_r_as_tested"] > 0 and peek["status"] != "pass"
+    assert peek["late_entry"]["share_of_expectancy_kept"] < 0.5
+    assert pg.execution_stress(TREND, market(6000, 2), cost=COST)["status"] == "fail"
+    assert ok == pg.execution_stress(TREND, market(6000, 1, trend=0.35), cost=COST)
+
+
+def test_signal_study_finds_planted_momentum_and_nothing_in_noise():
+    edge = pg.signal_study(MOMENTUM, market(6000, 1, trend=0.35), cost=COST)
+    noise = pg.signal_study(MOMENTUM, market(6000, 2), cost=COST)
+    assert edge["status"] == "pass" and noise["status"] == "fail"
+    mom = next(x for x in edge["lines"] if x["name"] == "mom")
+    assert mom["horizons"][0]["ic"] > 0.1 and mom["horizons"][0]["quarters_with_the_same_sign"] == 4
+    assert next(x for x in edge["lines"] if x["name"] == "ma")["on_price_scale"]
+    json.dumps(edge, allow_nan=False)
+
+
+def test_signal_study_refuses_a_line_that_repaints():
+    leak = HEAD + "def indicator(bars, n=5):\n    c = bars['close'].to_numpy(float)\n    return pd.Series(c).shift(-n).to_numpy() / c - 1\n"  # noqa: E501
+    out = pg.signal_study(leak, market(3000, 2), cost=COST)
+    assert out["status"] == "fail" and out["repaints"] == ["value"]
+
+
+def test_signal_study_is_causal():
+    """Changing prices after bar k must not change which samples before k carry which forward return."""
+    bars = market(3000, 4)
+    late = bars.copy()
+    late.iloc[2600:, :4] *= 1.5
+    a, b = pg.signal_study(MOMENTUM, bars.iloc[:2500], cost=COST), pg.signal_study(MOMENTUM, late.iloc[:2500], cost=COST)  # noqa: E501
+    assert a == b
+
+
+def test_vol_target_uses_only_the_past():
+    rng = np.random.default_rng(5)
+    x = rng.normal(0.02, 1, 1500) * np.exp(np.sin(np.arange(1500) / 60.0))          # volatility that drifts, as it does
+    y = x.copy()
+    y[1000:] *= 7
+    assert np.allclose(pg.vol_target(x)[:1000], pg.vol_target(y)[:1000])
+    rep = pg.vol_target_report(x)
+    spread = lambda s: np.ptp(pd.Series(s[100:]).rolling(60).std().dropna())        # noqa: E731
+    assert spread(pg.vol_target(x)) < 0.6 * spread(x)                                # the swings in risk are flattened
+    assert rep["worst_day_r_after_same_size"] > rep["worst_day_r_before"]            # and the wild days are cut down
+    assert rep["status"] in ("pass", "warn", "fail") and 0.5 < rep["average_scale"] < 2
+    assert pg.vol_target_report(x[:100])["status"] == "skip"
+
+
+def test_ensemble_report_exposes_the_hindsight_best():
+    rng = np.random.default_rng(7)
+    noise = rng.normal(0, 1, (1500, 12))
+    out = pg.ensemble_report(noise.T.tolist(), periods_per_year=365.0)
+    assert out["best_setting_with_hindsight"]["sharpe_whole_history"] > out["sharpe_out_of_sample"]["best_picked_on_the_past"]  # noqa: E501
+    assert out["status"] in ("fail", "warn", "pass") and out["days_out_of_sample"] == 900
+    good = pg.ensemble_report((noise + 0.1).T.tolist())
+    assert good["status"] == "pass"
+    assert good["sharpe_out_of_sample"]["ensemble_of_all"] > good["sharpe_out_of_sample"]["median_single_setting"]
+    assert pg.ensemble_report(noise[:, :2].T.tolist())["status"] == "skip"
+
+
+def test_book_weights_follow_the_diversification_arithmetic():
+    rng = np.random.default_rng(9)
+    legs = rng.normal(0.05, 1, (3000, 6)) * np.array([1, 1, 2, 2, 4, 4])            # uncorrelated, different volatility
+    out = pg.book_weights(legs.T.tolist(), list("abcdef"))
+    w = [x["risk_parity_weight"] for x in out["legs"]]
+    assert abs(sum(w) - 1) < 1e-9 and w[0] > 1.6 * w[2] > 2.5 * w[4]                  # inverse volatility
+    assert abs(out["average_correlation"]) < 0.05
+    assert abs(out["book_sharpe_risk_parity_whole_history"] - out["sharpe_the_arithmetic_predicts"]) < 0.35
+    assert out["book_sharpe_risk_parity_whole_history"] > 1.6 * out["average_leg_sharpe"]
+    same = np.repeat(legs[:, :1], 4, axis=1) + rng.normal(0, 0.05, (3000, 4))        # one bet four times
+    dup = pg.book_weights(same.T.tolist())
+    assert dup["status"] == "warn" and dup["average_correlation"] > 0.9
+    assert pg.book_weights(legs[:, :1].T.tolist())["status"] == "skip"
+    json.dumps(out, allow_nan=False)

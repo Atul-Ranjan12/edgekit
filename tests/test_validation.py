@@ -280,3 +280,78 @@ def test_block_bootstrap_mc_shapes_and_dd95():
 def test_cost_stress_is_reexported():
     from edgekit.costs import cost_stress as _cs
     assert v.cost_stress is _cs
+
+
+# ---- error bars and multiple testing -------------------------------------------
+def test_min_track_record_matches_the_published_example():
+    """Bailey & López de Prado: an annual Sharpe of 2 needs about 2.73 years of daily data to beat 1 at 95%."""
+    from edgekit.validation import min_track_record
+    r = np.random.default_rng(0).normal(0, 1, 200_000)
+    r = (r - r.mean()) / r.std() + 2 / np.sqrt(252)
+    assert abs(min_track_record(r, 1 / np.sqrt(252)) / 252 - 2.73) < 0.02
+    assert min_track_record(r, 3 / np.sqrt(252)) == float("inf")
+
+
+def test_lo_annualisation_matches_the_published_example():
+    """Lo (2002): monthly to annual is 3.46 for IID returns and 2.88 with first-order autocorrelation of 0.2."""
+    from edgekit.validation import lo_annualisation
+    rng = np.random.default_rng(0)
+    e = rng.normal(0, 1, 400_000)
+    x = np.zeros_like(e)
+    for i in range(1, len(x)):
+        x[i] = 0.2 * x[i - 1] + e[i]
+    assert abs(lo_annualisation(e, 12) - 3.46) < 0.03 and abs(lo_annualisation(x, 12) - 2.88) < 0.03
+
+
+def test_expected_max_sharpe_reproduces_the_minimum_backtest_length():
+    """Bailey et al. (2014): with five years of data, about 45 independent tries reach an annual Sharpe of 1 by luck."""
+    from edgekit.validation import expected_max_sharpe
+    assert abs(expected_max_sharpe(45, 5) - 1.0) < 0.02
+    assert expected_max_sharpe(1, 5) == 0 and expected_max_sharpe(200, 5) > expected_max_sharpe(45, 5) > expected_max_sharpe(45, 10)  # noqa: E501
+    sims = np.random.default_rng(1).normal(0, 1, (4000, 45)).max(1).mean()             # the formula against simulation
+    assert abs(expected_max_sharpe(45, 1, sr_std=1.0) - sims) < 0.05
+
+
+def test_haircut_sharpe_is_nonlinear():
+    from edgekit.validation import haircut_sharpe
+    assert abs(haircut_sharpe(1.0, 5, 1) - 1.0) < 1e-6
+    assert haircut_sharpe(0.5, 5, 50) == 0
+    low, high = haircut_sharpe(1.0, 5, 20) / 1.0, haircut_sharpe(3.0, 5, 20) / 3.0
+    assert low < 0.5 < 0.9 < high
+
+
+def test_optimal_block_length_grows_with_persistence():
+    from edgekit.validation import optimal_block_length
+    rng = np.random.default_rng(0)
+    e = rng.normal(0, 1, 3000)
+
+    def ar(phi):
+        x = np.zeros_like(e)
+        for i in range(1, len(x)):
+            x[i] = phi * x[i - 1] + e[i]
+        return x
+    b0, b2, b8 = optimal_block_length(e), optimal_block_length(ar(0.2)), optimal_block_length(ar(0.8))
+    assert 1 <= b0 < b2 < b8 <= np.ceil(min(3 * np.sqrt(3000), 1000))
+    assert b0 < 4 and b8 > 15
+    assert optimal_block_length(np.ones(50)) == 1 and optimal_block_length([1.0, 2.0]) == 1
+
+
+def test_stationary_bootstrap_blocks_are_geometric_and_seeded():
+    from edgekit.validation import stationary_bootstrap
+    idx = stationary_bootstrap(1000, 10, 400, np.random.default_rng(1))
+    assert idx.shape == (400, 1000) and idx.min() >= 0 and idx.max() == 999
+    step = np.diff(idx, axis=1)
+    cont = (step == 1) | (step == -999)
+    assert abs((~cont).mean() - 0.1) < 0.01                                            # a new block one step in ten
+    assert abs(np.bincount(idx.ravel(), minlength=1000).std() / 400) < 0.2             # every row equally likely
+    assert np.array_equal(idx, stationary_bootstrap(1000, 10, 400, np.random.default_rng(1)))
+    x = np.cumsum(np.random.default_rng(2).normal(0, 1, 1000))                         # dependence survives inside blocks  # noqa: E501
+    assert np.corrcoef(x[idx[0]][1:], x[idx[0]][:-1])[0, 1] > 0.5
+
+
+def test_pbo_reports_out_of_sample_loss_beside_the_rank():
+    rng = np.random.default_rng(0)
+    M = rng.normal(0, 1, (2000, 20))
+    noise, plateau = v.pbo_cscv(M, 10), v.pbo_cscv(M + 0.15, 10)
+    assert noise["splits"] == 252 and noise["configs"] == 20
+    assert noise["prob_oos_loss"] > 0.2 and plateau["prob_oos_loss"] < 0.05 and plateau["pbo"] > 0.3

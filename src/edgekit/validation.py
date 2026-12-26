@@ -40,6 +40,8 @@ __all__ = [
     "permute_ohlc", "permute_returns", "mcpt", "pbo_cscv", "deflated_sharpe",
     "walk_forward", "oos_split", "is_oos_split", "is_it_beta", "param_sweep",
     "regime_by_year", "regime_by_adx", "block_bootstrap_mc", "dd95", "cost_stress",
+    "optimal_block_length", "stationary_bootstrap", "expected_max_sharpe", "min_track_record",
+    "lo_annualisation", "haircut_sharpe",
 ]
 
 _EMC = 0.5772156649015329  # Euler-Mascheroni, for the expected-max-Sharpe under the null
@@ -169,13 +171,21 @@ def mcpt(real_stat: float, null_fn, n: int = 1000, rng=None) -> float:
 # 4. overfitting diagnostics
 # --------------------------------------------------------------------------- #
 def pbo_cscv(M, S: int = 16) -> dict:
-    """Probability of Backtest Overfitting via CSCV (Bailey & López de Prado).
+    """Probability of Backtest Overfitting via CSCV (Bailey, Borwein, López de Prado & Zhu).
 
     ``M`` is a ``T × Nconfig`` matrix of per-period returns (one column per config you
     tried). Split time into ``S`` blocks; over every balanced train/test partition, pick
-    the IS-best config and record its OOS *rank*. PBO = fraction of splits where the
-    IS-winner lands in the bottom half OOS (logit ≤ 0). >50% = overfit (your selection has
-    no OOS predictive power); <35% = acceptable. Returns ``{pbo, median_logit}``.
+    the IS-best config and record its OOS *rank* r (1 = worst), the relative rank
+    ω = r/(N+1) and its logit λ = ln(ω/(1−ω)). PBO = fraction of splits where the
+    IS-winner lands in the bottom half OOS (λ ≤ 0). >50% = overfit (your selection has
+    no OOS predictive power); <35% = acceptable.
+
+    PBO judges the *selection*, not the family: when every config carries the same real
+    edge, the ranking is noise and PBO sits near 0.5 while the winner still earns out of
+    sample. So the result also carries ``prob_oos_loss`` (share of splits where the
+    IS-winner's OOS Sharpe is ≤ 0), the mean IS and OOS per-period Sharpe of the winner
+    and ``degradation_slope`` (OLS slope of the winner's OOS Sharpe on its IS Sharpe
+    across splits; ≤ 0 means a better in-sample fit bought nothing out of sample).
     """
     M = np.asarray(M, float)
     if M.ndim == 1:
@@ -185,23 +195,28 @@ def pbo_cscv(M, S: int = 16) -> dict:
     bsum = np.array([M[b].sum(0) for b in blocks])
     bsq = np.array([(M[b] ** 2).sum(0) for b in blocks])
     bn = np.array([len(b) for b in blocks])
-    lam = []
+    lam, is_best, oos_best = [], [], []
     for combo in itertools.combinations(range(S), S // 2):
         m = np.zeros(S, bool)
         m[list(combo)] = True
         ns = bn[m].sum()
         mu = bsum[m].sum(0) / ns
         var = bsq[m].sum(0) / ns - mu ** 2
-        sr_is = np.where(var > 0, mu / np.sqrt(var), -9.0)
+        sr_is = np.where(var > 0, mu / np.sqrt(np.where(var > 0, var, 1.0)), -9.0)
         no = bn[~m].sum()
         muo = bsum[~m].sum(0) / no
         varo = bsq[~m].sum(0) / no - muo ** 2
-        sr_oos = np.where(varo > 0, muo / np.sqrt(varo), -9.0)
+        sr_oos = np.where(varo > 0, muo / np.sqrt(np.where(varo > 0, varo, 1.0)), -9.0)
         nstar = int(np.argmax(sr_is))
         rank = (np.argsort(np.argsort(sr_oos))[nstar] + 1) / (ncfg + 1)  # OOS rank of IS-best
         lam.append(math.log(rank / (1 - rank)) if 0 < rank < 1 else (5.0 if rank >= 1 else -5.0))
-    lam = np.array(lam)
-    return {"pbo": float((lam <= 0).mean()), "median_logit": float(np.median(lam))}
+        is_best.append(float(sr_is[nstar]))
+        oos_best.append(float(sr_oos[nstar]))
+    lam, xi, xo = np.array(lam), np.array(is_best), np.array(oos_best)
+    slope = float(np.polyfit(xi, xo, 1)[0]) if len(xi) > 2 and xi.std() > 0 else 0.0
+    return {"pbo": float((lam <= 0).mean()), "median_logit": float(np.median(lam)),
+            "prob_oos_loss": float((xo <= 0).mean()), "is_sharpe": float(xi.mean()), "oos_sharpe": float(xo.mean()),
+            "degradation_slope": slope, "splits": int(len(lam)), "configs": int(ncfg)}
 
 
 def deflated_sharpe(returns, n_trials: int = 1, sr_std: float | None = None,
@@ -237,6 +252,140 @@ def deflated_sharpe(returns, n_trials: int = 1, sr_std: float | None = None,
     else:
         sr0 = 0.0
     return float(_norm_cdf((sr - sr0) * math.sqrt(T - 1) / denom))
+
+
+def expected_max_sharpe(n_trials: int, n_obs: float = 1.0, sr_std: float | None = None) -> float:
+    """Best Sharpe that ``n_trials`` independent tries with NO skill are expected to show.
+
+    E[max] ≈ σ·[(1−γ)·Φ⁻¹(1−1/N) + γ·Φ⁻¹(1−1/(N·e))], γ the Euler-Mascheroni constant
+    (Bailey & López de Prado, the deflated Sharpe ratio). ``sr_std`` is the spread of the
+    Sharpe estimates across trials; left out, it is the null sampling error 1/√n_obs, so
+    with ``n_obs`` in YEARS the answer is an annualised Sharpe: the bar luck alone clears.
+    Inverting it for the data length gives the minimum backtest length of Bailey et al. (2014).
+    """
+    n = int(n_trials)
+    if n <= 1:
+        return 0.0
+    sd = sr_std if sr_std is not None else 1.0 / math.sqrt(max(float(n_obs), 1e-12))
+    return float(sd * ((1 - _EMC) * _norm_ppf(1 - 1.0 / n) + _EMC * _norm_ppf(1 - 1.0 / (n * math.e))))
+
+
+def min_track_record(returns, sr_benchmark: float = 0.0, confidence: float = 0.95) -> float:
+    """Minimum track record length (Bailey & López de Prado 2012), in observations.
+
+    MinTRL = 1 + [1 − γ₃·SR + (γ₄−1)/4·SR²]·(Φ⁻¹(conf)/(SR − SR*))², with SR the
+    per-period Sharpe and γ₃, γ₄ the skewness and (Pearson) kurtosis of the returns. It is
+    how long a record with these moments must be before the Sharpe can be said to beat
+    ``sr_benchmark`` (same per-period units). ``inf`` when the Sharpe is not above it.
+    """
+    r = np.asarray(returns, float)
+    r = r[np.isfinite(r)]
+    sd = r.std() if len(r) else 0.0
+    if len(r) < 3 or sd == 0:
+        return math.inf
+    sr = r.mean() / sd
+    if sr <= sr_benchmark:
+        return math.inf
+    adj = max(1 - _skew(r) * sr + (_kurtosis(r) - 1) / 4 * sr ** 2, 1e-12)
+    return float(1 + adj * (_norm_ppf(confidence) / (sr - sr_benchmark)) ** 2)
+
+
+def lo_annualisation(returns, q: float, max_lag: int | None = None) -> float:
+    """Lo (2002) factor η(q) that turns a per-period Sharpe into a q-period one.
+
+    η(q) = q / √(q + 2·Σ_{k=1}^{q−1} (q−k)·ρ_k). With no autocorrelation it is the usual
+    √q; positive autocorrelation makes it smaller, so √q overstates the annual Sharpe.
+    Autocorrelations beyond ``max_lag`` are taken as zero (default: all q−1, which is
+    noisy when q is large; 10 to 20 lags is a sensible cap for daily data).
+    """
+    r = np.asarray(returns, float)
+    r = r[np.isfinite(r)]
+    n, q = len(r), float(q)
+    x = r - r.mean() if n else r
+    g0 = float(x @ x)
+    if n < 3 or g0 <= 0 or q <= 1:
+        return math.sqrt(max(q, 0.0))
+    top = int(min(math.ceil(q) - 1, n - 1, max_lag if max_lag is not None else n))
+    s = sum((q - k) * float(x[k:] @ x[:-k]) / g0 for k in range(1, top + 1))
+    return float(q / math.sqrt(max(q + 2 * s, 1e-12)))
+
+
+def haircut_sharpe(sharpe_annual: float, years: float, n_trials: int) -> float:
+    """Annual Sharpe after a Bonferroni multiple-testing haircut (Harvey & Liu 2015).
+
+    t = SR·√years → two-sided p → p_adj = min(N·p, 1) → back to t → SR. The haircut is
+    not a flat discount: a marginal Sharpe is cut to nothing, a very high one barely moves.
+    Bonferroni is the strictest of the paper's three adjustments.
+    """
+    if years <= 0 or not math.isfinite(sharpe_annual):
+        return 0.0
+    t = abs(sharpe_annual) * math.sqrt(years)
+    p = min(1.0, 2 * (1 - _norm_cdf(t)) * max(int(n_trials), 1))
+    if p >= 1.0:
+        return 0.0
+    if p <= 0.0:
+        return float(sharpe_annual)
+    return float(math.copysign(min(_norm_ppf(1 - p / 2), t) / math.sqrt(years), sharpe_annual))
+
+
+def optimal_block_length(x) -> float:
+    """Mean block length for the stationary bootstrap, chosen from the data.
+
+    Politis & White (2004) with the correction of Patton, Politis & White (2009):
+    b = (2·G²/D)^(1/3)·n^(1/3), G = 2·Σ_{k=1}^{M} λ(k/M)·k·R(k), D = 2·(R(0) + 2·Σ λ(k/M)·R(k))²,
+    R the sample autocovariance and λ the flat-top kernel (1 up to ½, then linear to 0 at 1).
+    M is twice the first lag that opens a run of K = max(5, log₁₀ n) autocorrelations inside
+    ±2·√(log₁₀ n / n). Capped at min(3·√n, n/3) and never below 1. The tuning constants
+    are those of the ``arch`` package, which takes them from Patton's reference code.
+    """
+    e = np.asarray(x, float).ravel()
+    e = e[np.isfinite(e)]
+    n = len(e)
+    if n < 11:
+        return 1.0
+    e = e - e.mean()
+    g0 = float(e @ e) / n
+    if g0 <= 0:
+        return 1.0
+    b_max = math.ceil(min(3 * math.sqrt(n), n / 3))
+    kn = max(5, int(math.log10(n)))
+    m_max = min(math.ceil(math.sqrt(n)) + kn, n - 2)
+    cv = 2 * math.sqrt(math.log10(n) / n)
+    acv = np.array([float(e[k:] @ e[:n - k]) / n for k in range(m_max + 2)])
+    rho = np.zeros(m_max + 2)
+    for k in range(1, m_max + 2):
+        d = math.sqrt(float(e[k:] @ e[k:]) * float(e[:-k] @ e[:-k]))
+        rho[k] = abs(acv[k] * n) / d if d > 0 else 0.0
+    opt = next((j for j in range(1, m_max - kn + 2) if np.all(rho[j:j + kn] < cv)), None)
+    m = m_max if opt is None else min(2 * max(opt, 1), m_max)
+    k = np.arange(1, m + 1)
+    lam = np.where(k / m <= 0.5, 1.0, 2 * (1 - k / m))
+    g = 2 * float((lam * k * acv[1:m + 1]).sum())
+    lrv = acv[0] + 2 * float((lam * acv[1:m + 1]).sum())
+    if lrv <= 0:
+        return 1.0
+    b = (2 * g ** 2 / (2 * lrv ** 2)) ** (1 / 3) * n ** (1 / 3)
+    return float(min(max(b, 1.0), b_max))
+
+
+def stationary_bootstrap(n: int, block: float, draws: int, rng=None) -> np.ndarray:
+    """Row indices for ``draws`` stationary-bootstrap resamples of a series of length ``n``.
+
+    Politis & Romano (1994): each resample starts at a random row and, at every step, jumps
+    to a new random row with probability 1/block or else moves on to the next row (wrapping
+    at the end). Block lengths are geometric with mean ``block``, so serial dependence up to
+    about that range survives and the resampled series stays stationary. Returns an int
+    array of shape (draws, n); index several aligned series with the same rows to keep their
+    cross-correlation.
+    """
+    rng = rng if rng is not None else bootstrap_rng()
+    n, draws = int(n), int(draws)
+    jump = rng.random((draws, n)) < 1.0 / max(float(block), 1.0)
+    jump[:, 0] = True
+    start = rng.integers(0, n, size=(draws, n))
+    t = np.arange(n)
+    last = np.maximum.accumulate(np.where(jump, t, 0), axis=1)        # where the current block began
+    return (np.take_along_axis(start, last, axis=1) + (t - last)) % n
 
 
 # --------------------------------------------------------------------------- #
