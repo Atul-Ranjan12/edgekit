@@ -15,7 +15,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-Apache--2.0-0a7039" alt="Licence: Apache 2.0"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-0a7039" alt="Python 3.10 or newer">
-  <img src="https://img.shields.io/badge/tests-416%20passing-0a7039" alt="416 tests passing">
+  <img src="https://img.shields.io/badge/tests-438%20passing-0a7039" alt="438 tests passing">
   <a href="https://www.edgekit.pro"><img src="https://img.shields.io/badge/site-edgekit.pro-0a7039" alt="Site: edgekit.pro"></a>
   <a href="https://www.edgekit.pro/whitepaper"><img src="https://img.shields.io/badge/white%20paper-An%20Audit%20and%20Nine%20Tests-0a7039" alt="White paper: An Audit and Nine Tests"></a>
 </p>
@@ -556,7 +556,7 @@ Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```bash
 pip install -e ".[all]"
-pytest                   # 416 tests: causality, statistical validity and round trips
+pytest                   # 438 tests: causality, statistical validity and round trips
 ruff check src tests
 ```
 

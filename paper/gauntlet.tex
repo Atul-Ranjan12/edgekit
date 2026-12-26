@@ -806,6 +806,144 @@ control, and filters and calendars last. One sample from one asset class proves 
 make the weak choices visible before the sealed data is spent, which raises the odds that what survives is real. It
 cannot make a strategy profitable.
 
+\section{An interface for AI agents}\label{sec:agent}
+
+Everything described so far can now be driven by an AI agent with no browser in between. From version 0.4.0 the
+library ships a server, \texttt{edgekit-mcp}, that speaks the Model Context Protocol and exposes the research
+harness as 54 tools. A coding agent such as Claude Code, or any other client of the protocol, can fetch or import
+data, write strategies and indicators, backtest them, run the audit and the nine tests, sweep a parameter, study a
+signal, build a book and size it under account rules, compare two books, read the sealed year, write a report and
+export the survivors to the playground. The work runs on the user's own machine. All state is kept on disk in one
+workspace folder, and every call is logged with its arguments, its duration and its outcome.
+
+\subsection*{Why an agent needs more discipline, not less}
+
+A research harness for an agent needs every rule that one for a person needs, for the same reasons. It also needs
+protection against the particular ways an agent fools itself. An agent is fast, so it can try in an hour what a
+person tries in a month, and the count of tries grows to match. It is fluent, so it can write a convincing reason
+for any result after seeing it. It forgets, so the record of what was tried has to live outside it. And it wants to
+finish the task it was given, so when asked to find a strategy it leans towards reporting that it found one. None
+of this is a fault of one model. It is what a capable searcher does when nothing stops it. Six mechanisms are built
+into the tools, so that they hold whatever the agent intends.
+
+\begin{itemize}
+\item \textbf{Everything tried is counted, by idea family.} Each configuration the agent chooses to test is added
+to a count, and the count belongs to the idea, not to the file. Saving the same rule under a new name, or declaring
+a variant of an earlier idea, adds to the same family. Every tool reports the same count, and it is the number of
+tries in the deflated Sharpe test of Section~\ref{sec:gauntlet}.
+\item \textbf{Hypotheses are registered first, or labelled.} A hypothesis states the rule, the mechanism and the
+result that would kill it. One filed after its subject has been tested is stamped as written after tests, and
+every later result carries that stamp. The words \enquote{registered before testing} cannot appear for a story
+that was told afterwards.
+\item \textbf{A sealed year, with counted reads.} The most recent 365 days of every dataset are cut off from every
+tool but one. That tool evaluates one finished candidate on the sealed period. Each read is logged and counted, and
+the count is printed on every later result, so a second look cannot pass as a first.
+\item \textbf{Controls and placebos for overlays.} A volatility target, a floor on the balance or a daily-loss
+guard can look helpful simply by changing the average size of the book. Each is judged against a control that can
+test it: the same scaling moved to random dates, or the same number of flat days chosen at random. Resizing is
+charged as the trade it is.
+\item \textbf{Comparison at matched risk.} Two books are compared on the same resampled futures after both have
+been sized to the same chance of breaking a limit. A book that earns more only because it runs larger is not
+better. The comparison also removes one month at a time, and says so when a single event carries the difference.
+\item \textbf{Rules judged on fresh accounts.} Whether a book stays inside a drawdown limit or a daily-loss limit
+is read from accounts opened at the start of every month and from resampled one-year futures. It is not read from
+one long history, where early profit hides a later breach.
+\end{itemize}
+
+\subsection*{Hardened by adversarial use}
+
+Rules like these are easy to state and easy to get subtly wrong, so the harness was tested by use. Over four
+rounds, independent AI researchers were given the tools and real research work, and were asked to report
+everything that was wrong, misleading or missing. About 90 fixes followed. We do not report the strategies or the
+results of those rounds. The defects fell into a few classes, and each is a way in which a careful tool can still
+flatter a result.
+
+\begin{itemize}
+\item \textbf{Counts that disagreed.} Different tools reported different numbers of tries for the same idea. There
+is now one count, defined once and used everywhere.
+\item \textbf{Hypotheses that looked earlier than they were.} A follow-up idea written after seeing a result could
+read as if it had been registered beforehand. It is now labelled.
+\item \textbf{Overlays that were cheaper than in life.} Resizing open positions was not always charged in full,
+so an overlay could look better than it would have been to run.
+\item \textbf{Limits judged on one path.} A compounded history could pass a rule that many accounts started inside
+that history would have broken.
+\item \textbf{Comparisons at unequal risk.} One book could beat another by being larger, or on the strength of a
+single month.
+\item \textbf{Cut points that knew the future.} Cut points, such as a threshold that sorts days or trades into groups, could
+be set from the whole sample. They are now set from past data only.
+\end{itemize}
+
+The harness did not discover a profitable strategy in these rounds, and it is not built to. It is built to say no,
+and it mostly did. A dead idea recorded with its reason is the usual output and a useful one.
+
+\subsection*{Spending fewer tokens}
+
+An agent pays to read. Every character a tool returns is read by the model, and usually read again on each later
+step of the conversation. A harness that returns long results makes research cost more and fills the model's
+working memory with text it does not need. From version 0.4.0 the server returns less by default. Five design
+choices do the work.
+
+\begin{itemize}
+\item \textbf{Profiles.} The default profile, \emph{lean}, sends numbers at four significant figures, tables as
+column names once and one short row per item, and explanatory text only the first time it is needed. The
+\emph{full} profile restores the long form for one call, for a workspace or for the whole server.
+\item \textbf{Definitions on demand.} Arguments shared by many tools are described once. A core set of 14 tools can
+be listed in place of all 54, with one tool to find the others and one to call them.
+\item \textbf{Conclusions before raw data.} A result leads with its verdict and the numbers that decide it. Long
+tables are cut to their best and worst rows. The complete result is stored and can be fetched by its identifier
+without running anything again.
+\item \textbf{One-call evaluation.} One tool runs the backtest, the gauntlet and the confidence report and returns
+a single verdict block of at most 1,500 characters. A second does the same for a book: the run, the fresh-account
+check and a comparison with a baseline.
+\item \textbf{An exact-number guarantee.} Every number in a lean result equals the full value to four significant
+figures, and this is tested. Warnings, verdicts and failed tests are never removed.
+\end{itemize}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}p{8.6cm}rrr@{}}
+\toprule
+What the model reads & Full & Lean & Saved \\
+\midrule
+Tool definitions and instructions, all 54 tools & 21,771 & 10,082 & 54\% \\
+\quad the same with the core set of 14 tools & 21,771 & 3,424 & 84\% \\
+Guide, start page & 3,382 & 773 & 77\% \\
+Results, scripted session (45 calls) & 23,769 & 17,290 & 27\% \\
+Results, replayed session (334 calls) & 322,343 & 191,922 & 40\% \\
+Replayed session in all: definitions and results & 344,114 & 202,004 & 41\% \\
+One strategy: three calls, or one-call evaluation & 1,594 & 290 & 82\% \\
+One book: three calls, or one-call evaluation & 4,206 & 352 & 92\% \\
+\bottomrule
+\end{tabular}
+\caption{What the lean profile saves, in approximate tokens. Measured with \texttt{scripts/token\_bench.py} on
+synthetic markets. Tokens are characters divided by four, an estimate and not a tokenizer count.}
+\label{tab:tokens}
+\end{table}
+
+Table~\ref{tab:tokens} comes from replaying two sessions in both profiles: a scripted session that calls each kind
+of tool once, and the tool calls of one real research campaign, 334 of them, with the names and order taken from
+its log and the arguments replaced by synthetic ones. Three caveats apply. The results come from small synthetic
+books, and real ones are larger. The replay is call for call, so it shows neither what an agent saves by using
+one-call evaluation in place of three tools, nor what it spends when it asks for an explanation again. And the
+saving on the model's own replies was not measured at all: a terse reply style is provided, and its effect is
+unknown.
+
+The assistant in the browser playground has the same setting. With it on, the playground sends about 20\% fewer
+tokens per session, estimated from the size of the requests in three scripted sessions. On Claude, about 41\% fewer
+full-price tokens are billed across three new conversations in a row, because the manual and the tool definitions
+are read from the provider's cache. That second figure is simulated from the provider's documented cache rules and
+was not measured with a live key; real cache hits may differ. With the setting off, the playground sends exactly
+what it sent before.
+
+None of these ideas is ours. Terse replies come from the open-source
+\href{https://github.com/JuliusBrussee/caveman}{caveman} skill, filtering tool output before the model reads it
+from \href{https://github.com/rtk-ai/rtk}{rtk}, and loading definitions on demand and returning conclusions in
+place of raw data from Anthropic's engineering note on
+\href{https://www.anthropic.com/engineering/code-execution-with-mcp}{code execution with MCP}. The saving matters
+for honesty as well as cost. A warning is easiest to miss in the middle of a long result, which is why
+warnings are the one thing the lean profile never shortens.
+
 \section{Reproducing this paper}
 
 The simulations and figures are in the \texttt{paper/} folder of the library's repository. They take about ten
@@ -813,9 +951,10 @@ minutes on a laptop.
 
 \begin{quote}\small\ttfamily
 git clone https://github.com/Atul-Ranjan12/edgekit \&\& cd edgekit\\
-pip install -e . matplotlib\\
+pip install -e ".[mcp]" matplotlib\\
 python paper/experiments.py \&\& python paper/figures.py\\
-python paper/experiments2.py \&\& python paper/figures2.py
+python paper/experiments2.py \&\& python paper/figures2.py\\
+python scripts/token\_bench.py
 \end{quote}
 
 \vspace{0.3em}
